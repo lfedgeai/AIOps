@@ -10,6 +10,23 @@ One OTel Collector sends the same OTLP data to both designs. `generate.py` makes
 
 Needs Docker, Python 3 with `requests`, and about 5 GB of free memory. Go runs in a container.
 
+## Profiles
+
+`PROFILE=<name> ./run.sh ...` changes the siloed stack only (`config/tuned/`, `docker-compose.tuned.yml`). Images, memory, cores and ClickHouse stay the same. Results go to `out/results_<traces>_s<seed>_<profile>.json`. Every setting that a profile does not change keeps Loki's or Tempo's stock value.
+
+| Profile | Change |
+|---|---|
+| `default` | The setup of the results below. |
+| `label` | The collector copies the log severity to a resource attribute, and Loki indexes it as a stream label. Error queries select `severity="ERROR"` streams and do not filter each line. |
+| `loki1m`, `loki5m` | Loki `split_queries_by_interval` 1m or 5m (stock 1h), `querier.max_concurrent` 16 (stock 4), query parallelism doubled. |
+| `tempo` | Tempo `querier.frontend_worker.parallelism` 8 (stock 2), `target_bytes_per_job` 10 MiB (stock 100 MiB), `ingester_shards` 8 (stock 3). |
+| `all1m`, `all5m` | `label` + `loki1m` or `loki5m` + `tempo`. |
+| `tuned` | The same as `label`: the only change that helped (see the ablation below). |
+
+Not changed in any profile: Thanos (about 2 ms of each task), result caches (ClickHouse's query cache is off too), Loki bloom filters (see Limits), and `trace_id` as a Loki label (too many values). Tempo dedicated attribute columns would not help: the queries use `service.name` and `status`, and these are already native columns.
+
+`./ablate.sh [traces] [runs] [rounds] [seed]` runs one session for each profile, and `python3 ablate_report.py` makes the tables.
+
 ## Tasks
 
 | Task | Question | Siloed calls |
@@ -57,14 +74,58 @@ What the data shows:
 
 These are latencies of 6 to 700 ms. They do not show an effect on MTTD or MTTR; an LLM call takes seconds. Part 3 measures that.
 
+## Tuned siloed stack (2026-11-30)
+
+### Ablation
+
+20k traces, seed 45, 4 rounds of 5 runs, one session for each profile (`results/ablation/`). Best siloed arm, p50 in ms:
+
+| Task | default | label | loki1m | loki5m | tempo | all1m | all5m |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| trace_context | 33.5 | 33.5 | 34.5 | 32.1 | 34.4 | 36.6 | 36.0 |
+| service_window | 48.2 | 37.8 | 73.2 | 45.7 | 50.9 | 39.5 | 38.3 |
+| error_drilldown | 54.4 | 31.0 | 55.7 | 56.2 | 56.0 | 31.1 | 32.5 |
+| bulk_join | 81.6 | 66.3 | 103.6 | 81.8 | 85.6 | 79.3 | 77.7 |
+
+- The severity label is the only change that helped. Loki time on the error queries fell from 45–63 ms to 5–20 ms.
+- A 1-minute split made Loki slower on every task (for example `trace_context` broad 52 to 80 ms): with four cores, the extra sub-queries cost more than they gain. A 5-minute split made no clear difference.
+- The Tempo settings made no task faster. On `bulk_join`, Tempo time went from about 50 to 60 ms.
+- With the label, Tempo takes most of the remaining siloed time on `service_window` (20k) and `bulk_join`.
+
+### Default against tuned
+
+Four pairs of sessions on the same day: two scales, two seeds, one `default` and one `tuned` session each, same settings as the results above (4 rounds of 10 runs). Data in `results/2026-11-30/`. No data loss and no wrong answers. Total time including correlation in Python, p50 in ms, seed 45 / seed 46:
+
+| Task | Traces | ClickHouse | Best siloed, default | Best siloed, tuned | Default / ClickHouse | Tuned / ClickHouse |
+|---|---:|---:|---:|---:|---:|---:|
+| trace_context | 20k | 4.4 / 5.0 | 39.8 / 34.0 | 28.9 / 30.4 | 9.0 / 6.8 | 5.5 / 4.4 |
+| trace_context | 100k | 7.5 / 7.3 | 56.2 / 66.4 | 52.2 / 53.8 | 7.5 / 9.1 | 7.5 / 7.0 |
+| service_window | 20k | 8.8 / 8.2 | 58.0 / 49.1 | 37.9 / 38.4 | 6.6 / 6.0 | 4.7 / 4.7 |
+| service_window | 100k | 11.7 / 11.6 | 148.8 / 162.2 | 9.9 / 11.3 | 12.8 / 14.0 | 1.0 / 1.1 |
+| error_drilldown | 20k | 14.4 / 14.7 | 58.1 / 57.4 | 30.8 / 34.5 | 4.0 / 3.9 | 2.2 / 2.3 |
+| error_drilldown | 100k | 19.0 / 17.9 | 313.7 / 350.9 | 142.5 / 171.0 | 16.5 / 19.6 | 7.7 / 7.8 |
+| bulk_join | 20k | 8.6 / 8.2 | 85.5 / 83.6 | 66.6 / 70.8 | 10.0 / 10.2 | 7.5 / 7.1 |
+| bulk_join | 100k | 13.3 / 14.2 | 379.1 / 499.3 | 316.2 / 371.6 | 28.5 / 35.2 | 23.6 / 27.5 |
+
+The ratio uses the ClickHouse time of the same session. The ClickHouse queries are the same in both sessions; their time differed by up to 38% between the two sessions of a pair (`trace_context` at 20k, seed 46), and by 15% or less in 12 of 16 cases.
+
+What the data shows:
+
+- Tuning made the siloed design faster, but ClickHouse was still faster on every task except one. On the other tasks, the tuned siloed design took 2.2 to 7.5 times as long as ClickHouse at 20k traces and 7.0 to 27.5 times as long at 100k (default, all tasks: 3.9 to 10.2 and 7.5 to 35.2).
+- The exception is `service_window` at 100k: about the same time as ClickHouse. The tuned Loki answers the error count per service from the error streams only (about 9 ms against 160 ms). Round 1 was still slow (163 and 186 ms), and rounds 2 to 4 took about 10 ms; the p50 shows the fast state. Tempo's metrics query took 4 ms at 100k and 36 ms at 20k, in both profiles; the cause was not found.
+- `error_drilldown` gains the most where the label applies to all its Loki calls: the gap to ClickHouse halves at both scales.
+- `trace_context` is faster in the 20k pair of this day, but not in the ablation, and the label does not apply to its query (all severities of one trace). Read it as noise.
+- `bulk_join` stays the hardest task for the siloed design, and its response is still about 5 MB at 100k traces (about 2% larger with the label, which every stream now carries) against 639 bytes from ClickHouse. Tuning changes how fast the stores answer, not how much data an agent must read and join.
+
 ## Limits
 
 - Synthetic data, one fault type, one node, local storage, warm caches, hot data (about 30 minutes). Thanos runs Receive and Query only: no object storage, Store Gateway, or Compactor. Metrics are few (17,280 points), so this is not a test of Thanos.
 - Loki bloom filters are not measured. They are experimental, need separate containers, and in a test here the queries were answered by the ingester (`usedBloomFilters: false`, no chunks from storage), where blooms do not apply. A store-only query returned no rows, for a reason that was not found.
 - The time ranges are backfilled. Tempo's `ingestion_time_range_slack` is raised to 3h, because the 2m default hides backfilled spans from time-filtered queries.
 - `service_window` with sequential calls became faster during each session: from about 340 to about 170 ms after round 1 at 100k, and from about 90 to about 55 ms after 2 or 3 rounds at 20k. The parallel arm, which always runs after it, does not show this. The cause was not found. The p50 in the table mixes both states.
-- The stores use mostly default settings and were not tuned by an expert. Image versions: Tempo 2.9.5 (not 3.x), Loki 3.6.22, Thanos 0.42.5, ClickHouse 26.3 (a newer 26.8 exists).
+- The results above use mostly default settings. The tuned profile changes only the settings in Profiles, and an expert might find more. Image versions: Tempo 2.9.5 (not 3.x), Loki 3.6.22, Thanos 0.42.5, ClickHouse 26.3 (a newer 26.8 exists).
 - The collector writes metric timestamps to ClickHouse with one-second precision (`DateTime`).
+- At 100k traces with seed 45, Tempo reached 1,534 MiB of its 1,536 MiB limit. Two sessions on 2026-11-30 (one default, one tuned) stopped because Tempo did not answer, most likely because it was killed at the limit. The repeated sessions completed. `bench.py` now prints the container state and the OOM flag when data is not complete. The memory limits are not changed, so that the results stay comparable.
 - Background load on the host: load average 3 to 7 on 16 threads.
 - Ingest rate, CPU, memory and disk (part 1), and MLflow logging, are not done.
 

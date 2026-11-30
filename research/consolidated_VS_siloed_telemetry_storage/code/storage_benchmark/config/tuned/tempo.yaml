@@ -1,0 +1,33 @@
+# Retrieval tuning on top of ../tempo.yaml. Same memory, same cores, no result cache.
+# The ${VAR:-x} defaults are Tempo's stock values; run.sh sets the tuned values for each profile.
+# Dedicated attribute columns are not added: the queries use resource.service.name and
+# status, which are already native columns in vParquet4.
+server: {http_listen_port: 3200, log_level: warn}
+distributor:
+  receivers: {otlp: {protocols: {grpc: {endpoint: 0.0.0.0:4317}}}}
+ingester: {max_block_duration: 5m}
+metrics_generator:
+  processor: {local_blocks: {filter_server_spans: false, flush_to_storage: false}}
+  traces_storage: {path: /tmp/tempo/generator/traces, ingestion_time_range_slack: 3h}
+  storage: {path: /tmp/tempo/generator/wal}
+  metrics_ingestion_time_range_slack: 3h
+querier:
+  # Stock 2: the querier takes only two jobs from the frontend at a time (tuned: 8).
+  frontend_worker: {parallelism: ${TEMPO_WORKERS:-2}}
+query_frontend:
+  search:
+    max_duration: 24h
+    default_result_limit: 20
+    max_result_limit: 0
+    # Stock 100 MiB: one job reads a whole block. Smaller jobs spread one block over the workers.
+    target_bytes_per_job: ${TEMPO_JOB_BYTES:-104857600}
+    ingester_shards: ${TEMPO_INGESTER_SHARDS:-3}
+  metrics: {max_duration: 24h, query_backend_after: 24h}
+storage:
+  trace: {backend: local, local: {path: /tmp/tempo/blocks}, wal: {path: /tmp/tempo/wal, ingestion_time_range_slack: 3h}}
+overrides:
+  defaults:
+    ingestion: {rate_limit_bytes: 536870912, burst_size_bytes: 536870912, max_traces_per_user: 0}
+    global: {max_bytes_per_trace: 0}
+    metrics_generator: {processors: [local-blocks]}
+usage_report: {reporting_enabled: false}

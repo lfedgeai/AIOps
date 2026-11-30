@@ -1,0 +1,21 @@
+# Siloed stack with retrieval tuning: PROFILE=<name> ./run.sh ... (profiles in run.sh).
+# Only config changes: images, memory and cores are the same as docker-compose.yml.
+# Every knob defaults to the stock value, so an unset variable means "not tuned".
+services:
+  loki:
+    command: [-config.file=/etc/loki/config.yaml, -config.expand-env=true]
+    volumes: !override ["./config/tuned/loki.yaml:/etc/loki/config.yaml:ro"]
+    environment:
+      LOKI_SPLIT: ${LOKI_SPLIT:-1h}
+      LOKI_MAX_CONCURRENT: ${LOKI_MAX_CONCURRENT:-4}
+      LOKI_MAX_PAR: ${LOKI_MAX_PAR:-32}
+      LOKI_TSDB_PAR: ${LOKI_TSDB_PAR:-128}
+  tempo:
+    command: [-config.file=/etc/tempo/config.yaml, -config.expand-env=true]
+    volumes: !override ["./config/tuned/tempo.yaml:/etc/tempo/config.yaml:ro"]
+    environment:
+      TEMPO_WORKERS: ${TEMPO_WORKERS:-2}
+      TEMPO_JOB_BYTES: ${TEMPO_JOB_BYTES:-104857600}
+      TEMPO_INGESTER_SHARDS: ${TEMPO_INGESTER_SHARDS:-3}
+  collector:
+    volumes: !override ["${COLLECTOR_CONFIG:-./config/collector.yaml}:/etc/otel/config.yaml:ro"]

@@ -19,6 +19,12 @@ ALL = '{service_name=~".+"}'
 VARIANTS = {"trace_context": ["broad_seq", "broad_par", "scoped"], "service_window": ["broad_seq", "broad_par"],
             "error_drilldown": ["broad_seq", "scoped"], "bulk_join": ["broad_seq", "broad_par", "scoped"]}
 def scope(svcs): return '{service_name=~"%s"}' % "|".join(sorted(svcs))
+# default: Loki streams by service only; error logs are found with a line filter.
+# LOKI_SEVERITY_LABEL=1: the collector adds severity as a stream label (config/tuned), so the selector picks error streams.
+PROFILE = os.environ.get("PROFILE", "default")
+LABEL = os.environ.get("LOKI_SEVERITY_LABEL") == "1"
+def errors(sel): return sel[:-1] + ', severity="ERROR"}' if LABEL else sel + ' | severity_text="ERROR"'
+KNOBS = ["COLLECTOR_CONFIG", "LOKI_SEVERITY_LABEL", "LOKI_SPLIT", "LOKI_MAX_CONCURRENT", "LOKI_MAX_PAR", "LOKI_TSDB_PAR", "TEMPO_WORKERS", "TEMPO_JOB_BYTES", "TEMPO_INGESTER_SHARDS"]
 PAGE = 5000  # Loki's default max_entries_limit_per_query
 
 
@@ -79,7 +85,7 @@ class Siloed:
         f0, f1 = self.m["f0"], self.m["f1"]
         self.all(v == "broad_par",
             lambda: self.get("tempo", f"{TEMPO}/api/metrics/query_range", q="{} | count_over_time() by (resource.service.name, status)", start=f0 // NS, end=f1 // NS, step="60s"),
-            lambda: self.get("loki", f"{LOKI}/loki/api/v1/query_range", query='sum by (service_name) (count_over_time(%s | severity_text="ERROR" [1m]))' % ALL, start=f0 + MIN, end=f1, step="60"),
+            lambda: self.get("loki", f"{LOKI}/loki/api/v1/query_range", query='sum by (service_name) (count_over_time(%s [1m]))' % errors(ALL), start=f0 + MIN, end=f1, step="60"),
             lambda: self.get("thanos", f"{THANOS}/api/v1/query_range", query="max by (service_name) (max_over_time(app_request_error_ratio[1m]))", start=(f0 + MIN) // NS, end=f1 // NS, step=60))
 
     def error_drilldown(self, v):
@@ -92,7 +98,7 @@ class Siloed:
         ids = correlate.search_ids(self.raw)
         sel = scope(correlate.search_services(self.raw)) if v == "scoped" else ALL
         for i in range(0, len(ids), 150):  # keep the URL short
-            self.logs('%s | severity_text="ERROR" | trace_id=~"%s"' % (sel, "|".join(ids[i:i + 150])), d0, d1 + MIN)
+            self.logs('%s | trace_id=~"%s"' % (errors(sel), "|".join(ids[i:i + 150])), d0, d1 + MIN)
 
     def bulk_join(self, v):
         f0, f1 = self.m["f0"], self.m["f1"]
@@ -100,7 +106,7 @@ class Siloed:
         sel = ALL
         if v == "scoped":
             tempo(); sel = scope(correlate.search_services(self.raw))
-        loki = lambda: self.logs('%s | severity_text="ERROR" | trace_id!=""' % sel, f0, f1 + MIN)
+        loki = lambda: self.logs('%s | trace_id!=""' % errors(sel), f0, f1 + MIN)
         loki() if v == "scoped" else self.all(v == "broad_par", tempo, loki)
 
 
@@ -177,7 +183,10 @@ def wait_visible(m, timeout=300):
             except Exception as ex: got[k] = repr(ex)[:80]
         if all(got[k] == w for k, (_, w) in probes.items()): return got
         time.sleep(2)
-    raise SystemExit(f"data not complete: {[(k, got[k], w) for k, (_, w) in probes.items() if got[k] != w]}")
+    # Say why: a store that stopped (for example out of memory) looks like a connection error.
+    ps = subprocess.run(["docker", "compose", "ps", "-a", "--format", "{{.Service}} {{.State}} {{.Status}}"], capture_output=True, text=True).stdout
+    oom = {c: subprocess.run(["docker", "inspect", "-f", "{{.State.OOMKilled}} exit={{.State.ExitCode}}", f"tsb45-{c}-1"], capture_output=True, text=True).stdout.strip() for c in SILOED + ["clickhouse"]}
+    raise SystemExit(f"data not complete: {[(k, got[k], w) for k, (_, w) in probes.items() if got[k] != w]}\ncontainers:\n{ps}oom-killed: {oom}")
 
 
 def main():
@@ -188,7 +197,7 @@ def main():
     p.add_argument("--go", default="out/correlate")
     a = p.parse_args()
     m = json.loads(Path(a.corpus).read_text()); f0_ms = m["f0"] // 10**6
-    res = {"corpus": {k: v for k, v in m.items() if k != "truth"}, "rounds": a.rounds, "runs": a.runs, "warmup": a.warmup,
+    res = {"profile": PROFILE, "knobs": {k: os.environ[k] for k in KNOBS if k in os.environ}, "corpus": {k: v for k, v in m.items() if k != "truth"}, "rounds": a.rounds, "runs": a.runs, "warmup": a.warmup,
            "host": {"cpuset": os.environ.get("BENCH_CPUSET", "0,2,4,6"), "load": [os.getloadavg()]}, "tasks": {}}
     res["ingested"] = wait_visible(m)
     print("ingest complete, no loss:", res["ingested"])
