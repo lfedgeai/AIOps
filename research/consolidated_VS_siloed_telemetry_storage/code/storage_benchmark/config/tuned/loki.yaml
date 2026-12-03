@@ -1,0 +1,37 @@
+# Retrieval tuning on top of ../loki.yaml. Same memory, same cores, still no result cache.
+# The ${VAR:-x} defaults are Loki's stock values; run.sh sets the tuned values for each profile.
+auth_enabled: false
+server: {http_listen_port: 3100, grpc_server_max_recv_msg_size: 67108864, grpc_server_max_send_msg_size: 67108864, log_level: warn}
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /tmp/loki
+  storage: {filesystem: {chunks_directory: /tmp/loki/chunks, rules_directory: /tmp/loki/rules}}
+  replication_factor: 1
+  ring: {kvstore: {store: inmemory}}
+schema_config:
+  configs:
+    - {from: 2024-01-01, store: tsdb, object_store: filesystem, schema: v13, index: {prefix: index_, period: 24h}}
+query_range: {cache_results: false, parallelise_shardable_queries: true}
+# More sub-queries run at the same time on the four cores (tuned: 16).
+querier: {max_concurrent: ${LOKI_MAX_CONCURRENT:-4}}
+limits_config:
+  allow_structured_metadata: true
+  ingestion_rate_mb: 256
+  ingestion_burst_size_mb: 512
+  per_stream_rate_limit: 128MB
+  per_stream_rate_limit_burst: 256MB
+  max_entries_limit_per_query: 100000
+  max_query_series: 10000
+  reject_old_samples: false
+  # Stock 1h: a 5 to 7 minute task window is one sub-query. 1m or 5m gives several.
+  split_queries_by_interval: ${LOKI_SPLIT:-1h}
+  max_query_parallelism: ${LOKI_MAX_PAR:-32}
+  tsdb_max_query_parallelism: ${LOKI_TSDB_PAR:-128}
+  # Severity (set by config/tuned/collector.yaml) becomes a stream label. Without that
+  # collector config the attribute is absent and this has no effect. Error queries then read
+  # only the error streams. Low cardinality: one value per severity.
+  otlp_config:
+    resource_attributes:
+      attributes_config:
+        - {action: index_label, attributes: [severity]}
+analytics: {reporting_enabled: false}
