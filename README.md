@@ -41,6 +41,10 @@ The runtime harness (`runtime_harness/`) assembles best-performing AIOps compone
 ## Demo
 The demo is where the contributors assemble working demos and products to showcase.
 
+The Agent Mesh reference implementation is in [`demo/demo-10-agent-mesh`](demo/demo-10-agent-mesh/README.md).
+It runs as local processes, on podman, or on kind, and includes the deterministic
+logistics sourcing scenario, the guided demo, and the animated target flow.
+
 ## AIOps workflow and high level component overview
 ![Alt text](AIOpsOverview.png)
 

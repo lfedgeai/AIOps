@@ -1,0 +1,24 @@
+# LiteLLM proxy config — model routing layer (Tech Stack §10.1 "Routing & Aggregation").
+#
+# Routes the model name `stub-1` to the offline OpenAI-compatible stub model.
+# Env-var templating (`os.environ/<VAR>`) is used for both values that differ
+# between deployment modes; every runner sets them:
+#   - STUB_BASE:        containers / k8s  → http://stub-llm:8099/v1 (baked in the
+#                       Containerfile), host run (run.sh) → http://127.0.0.1:8099/v1
+#   - LITELLM_MASTER_KEY: gateway bearer key; demo default "sk-superbp-demo"
+#                       (run.sh / Containerfile / k8s manifests set it; agents send
+#                       it via SUPERBP_LLM_API_KEY). LiteLLM >= 1.10x refuses to
+#                       start without a master key.
+# A no-env variant with host URLs baked in is provided in litellm-config.local.yaml.
+model_list:
+  - model_name: stub-1
+    litellm_params:
+      model: openai/stub-1
+      api_base: os.environ/STUB_BASE
+      api_key: dummy
+
+litellm_settings:
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

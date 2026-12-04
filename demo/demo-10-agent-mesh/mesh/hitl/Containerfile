@@ -1,0 +1,10 @@
+FROM python:3.12-slim
+RUN useradd -m -u 10001 svc && mkdir -p /data && chown svc:svc /data
+WORKDIR /app
+COPY common/ /app/common/
+COPY mesh/hitl/ /app/svc/
+RUN pip install --no-cache-dir '/app/common[otel]' /app/svc
+USER svc
+ENV PORT=8103 SUPERBP_DATA_DIR=/data
+EXPOSE 8103
+CMD ["python", "-m", "uvicorn", "mesh_hitl.app:app", "--host", "0.0.0.0", "--port", "8103"]

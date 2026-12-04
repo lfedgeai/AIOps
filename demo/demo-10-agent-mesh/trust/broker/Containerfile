@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+RUN useradd -m -u 10001 svc
+WORKDIR /app
+COPY common/ /app/common/
+COPY trust/broker/ /app/svc/
+RUN pip install --no-cache-dir '/app/common[otel]' /app/svc \
+    && mkdir -p /data && chown svc:svc /data
+USER svc
+ENV PORT=8080 SUPERBP_DATA_DIR=/data
+EXPOSE 8080
+CMD ["sh", "-c", "uvicorn trust_broker.app:app --host 0.0.0.0 --port ${PORT:-8080}"]
