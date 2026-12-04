@@ -1,0 +1,67 @@
+# stub-llm — offline OpenAI-compatible model (port 8099). ClusterIP.
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: stub-llm
+      namespace: superblueprint
+      labels:
+        app.kubernetes.io/part-of: superblueprint
+        app.kubernetes.io/name: stub-llm
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: stub-llm
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: superblueprint
+            app.kubernetes.io/name: stub-llm
+        spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            fsGroup: 10001
+          containers:
+            - name: stub-llm
+              image: localhost/superbp/stub-llm:0.2.0
+              imagePullPolicy: IfNotPresent
+              ports:
+                - containerPort: 8099
+              env:
+                - name: PORT
+                  value: "8099"
+                - name: SUPERBP_OTEL
+                  value: "0" # the model stub is not instrumented
+              readinessProbe:
+                httpGet:
+                  path: /healthz
+                  port: 8099
+                initialDelaySeconds: 5
+                periodSeconds: 5
+              livenessProbe:
+                httpGet:
+                  path: /healthz
+                  port: 8099
+                initialDelaySeconds: 5
+                periodSeconds: 5
+
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: stub-llm
+      namespace: superblueprint
+      labels:
+        app.kubernetes.io/part-of: superblueprint
+        app.kubernetes.io/name: stub-llm
+    spec:
+      type: ClusterIP
+      selector:
+        app.kubernetes.io/name: stub-llm
+      ports:
+        - name: http
+          port: 8099
+          targetPort: 8099

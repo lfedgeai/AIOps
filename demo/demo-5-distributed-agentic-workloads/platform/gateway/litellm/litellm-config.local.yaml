@@ -1,0 +1,20 @@
+# LiteLLM proxy config — host (local-process) variant.
+#
+# Identical to litellm-config.yaml but with the stub-llm URL baked to 127.0.0.1
+# so no STUB_BASE environment variable is needed on a developer machine
+# (demo/run_local.sh uses the templated variant with
+# STUB_BASE=http://127.0.0.1:8099/v1; either file works locally).
+# LITELLM_MASTER_KEY is still required by LiteLLM >= 1.10x — run.sh defaults it
+# to the demo key "sk-superbp-demo".
+model_list:
+  - model_name: stub-1
+    litellm_params:
+      model: openai/stub-1
+      api_base: http://127.0.0.1:8099/v1
+      api_key: dummy
+
+litellm_settings:
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

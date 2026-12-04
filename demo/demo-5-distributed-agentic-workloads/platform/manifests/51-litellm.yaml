@@ -1,0 +1,70 @@
+# litellm — model routing gateway (port 4000). ClusterIP.
+# Config (incl. STUB_BASE templating and the master key) is baked into the image;
+# the env below matches the image defaults and makes them explicit/overridable.
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: litellm
+      namespace: superblueprint
+      labels:
+        app.kubernetes.io/part-of: superblueprint
+        app.kubernetes.io/name: litellm
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: litellm
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: superblueprint
+            app.kubernetes.io/name: litellm
+        spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            fsGroup: 10001
+          containers:
+            - name: litellm
+              image: localhost/superbp/litellm:0.2.0
+              imagePullPolicy: IfNotPresent
+              ports:
+                - containerPort: 4000
+              env:
+                - name: STUB_BASE
+                  value: http://stub-llm:8099/v1
+                # Gateway bearer key — must match SUPERBP_LLM_API_KEY on the agents.
+                - name: LITELLM_MASTER_KEY
+                  value: sk-superbp-demo
+              readinessProbe:
+                httpGet:
+                  path: /health/liveliness
+                  port: 4000
+                initialDelaySeconds: 5
+                periodSeconds: 5
+              livenessProbe:
+                httpGet:
+                  path: /health/liveliness
+                  port: 4000
+                initialDelaySeconds: 5
+                periodSeconds: 5
+
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: litellm
+      namespace: superblueprint
+      labels:
+        app.kubernetes.io/part-of: superblueprint
+        app.kubernetes.io/name: litellm
+    spec:
+      type: ClusterIP
+      selector:
+        app.kubernetes.io/name: litellm
+      ports:
+        - name: http
+          port: 4000
+          targetPort: 4000

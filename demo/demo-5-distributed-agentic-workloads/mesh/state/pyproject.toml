@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "superbp-mesh-state"
+version = "0.2.0"
+description = "Agent Mesh control plane: state lifecycle and two-phase ownership transfer (mesh-state)"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    # superbp-common is the local ../../common package. Every documented install
+    # flow (Makefile, Containerfile, CI) installs ./common first in the same pip
+    # invocation, which satisfies this requirement. A literal
+    # `superbp-common @ file:../../common` cannot be expressed portably because
+    # pip resolves relative file URLs against the CWD, not against this file.
+    "superbp-common",
+]
+
+[tool.setuptools.packages.find]
+include = ["mesh_state*"]

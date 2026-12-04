@@ -1,0 +1,72 @@
+# OPTIONAL: Jaeger all-in-one for trace viewing. Not applied by deploy.sh's
+# default `kubectl apply -f platform/manifests/` (subdirectories are skipped).
+# Apply manually with:
+#   kubectl apply -f platform/manifests/optional/61-jaeger.yaml
+#   kubectl -n superblueprint port-forward svc/jaeger 16686:16686
+# then open http://127.0.0.1:16686.
+# The otel-collector forwards traces to jaeger:4317 whether or not this is
+# deployed (it retries in the background when Jaeger is absent).
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: jaeger
+      namespace: superblueprint
+      labels:
+        app.kubernetes.io/part-of: superblueprint
+        app.kubernetes.io/name: jaeger
+    spec:
+      replicas: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: jaeger
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: superblueprint
+            app.kubernetes.io/name: jaeger
+        spec:
+          containers:
+            - name: jaeger
+              image: docker.io/jaegertracing/all-in-one:1.62.0
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: COLLECTOR_OTLP_ENABLED
+                  value: "true"
+              ports:
+                - containerPort: 16686
+                  name: ui
+                - containerPort: 4317
+                  name: otlp-grpc
+              readinessProbe:
+                tcpSocket:
+                  port: 16686
+                initialDelaySeconds: 5
+                periodSeconds: 5
+              livenessProbe:
+                tcpSocket:
+                  port: 16686
+                initialDelaySeconds: 5
+                periodSeconds: 5
+
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: jaeger
+      namespace: superblueprint
+      labels:
+        app.kubernetes.io/part-of: superblueprint
+        app.kubernetes.io/name: jaeger
+    spec:
+      type: ClusterIP
+      selector:
+        app.kubernetes.io/name: jaeger
+      ports:
+        - name: ui
+          port: 16686
+          targetPort: 16686
+        - name: otlp-grpc
+          port: 4317
+          targetPort: 4317

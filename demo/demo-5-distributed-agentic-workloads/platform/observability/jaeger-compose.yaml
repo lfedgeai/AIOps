@@ -1,0 +1,19 @@
+# Optional Jaeger all-in-one for trace viewing (compose snippet, NOT part of the
+# core demo stack). Run with:
+#   podman-compose -f platform/observability/jaeger-compose.yaml up -d
+# or the equivalent podman run:
+#   podman run -d --name jaeger --network superbp -p 16686:16686 \
+#     -e COLLECTOR_OTLP_ENABLED=true docker.io/jaegertracing/all-in-one:1.62.0
+#
+# UI: http://127.0.0.1:16686 (service names: mesh-bus, broker, airlock, agents...).
+# The otel-collector forwards traces to jaeger:4317 (otlp/jaeger exporter in
+# otelcol-config.yaml), so run Jaeger on the same podman network as the collector.
+services:
+  jaeger:
+    image: docker.io/jaegertracing/all-in-one:1.62.0
+    container_name: jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686" # UI
+      - "4317:4317"   # OTLP gRPC (also used by the collector inside the network)
