@@ -3,8 +3,8 @@
 #
 # Works in all three demo modes (local processes, podman, k8s) because the
 # entry services are exposed on the same localhost ports:
-#   airlock 8082, mesh-hitl 8103, broker 8080, logistics-participants-core-systems 8096,
-#   mesh-registry 8100, buyer-agent 8090.
+#   airlock 8082, hitl-buyer 8103, buyer broker 8080, buyer edge 8111,
+#   vendor-apac edge 8133, mesh-registry 8100, buyer-agent 8090.
 #
 # Scenario (global supply-chain disruption, seeded and deterministic):
 #   1.  preflight healthz checks
@@ -32,7 +32,9 @@ HITL_URL="${HITL_URL:-http://127.0.0.1:8103}"
 BROKER_URL="${BROKER_URL:-http://127.0.0.1:8080}"
 AIRLOCK_URL="${AIRLOCK_URL:-http://127.0.0.1:8082}"
 BUYER_URL="${BUYER_URL:-${DIAGNOSTICS_URL:-http://127.0.0.1:8090}}"
-LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL="${LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL:-${CORE_SYSTEMS_URL:-http://127.0.0.1:8096}}"
+# the buyer org's edge (order book); the vendor-apac org's edge (injection proof)
+LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL="${LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL:-${CORE_SYSTEMS_URL:-http://127.0.0.1:8111}}"
+VENDOR_APAC_CORE_URL="${VENDOR_APAC_CORE_URL:-http://127.0.0.1:8133}"
 AIRLOCK_TOKEN="${AIRLOCK_TOKEN:-airlock-demo-token}"
 INTERNAL_TOKEN="${INTERNAL_API_TOKEN:-demo-internal}"
 BUS_ADMIN_TOKEN="${BUS_ADMIN_TOKEN:-mesh-admin}"
@@ -161,7 +163,7 @@ echo "               buyer=$BUYER_URL"
 say "1. Preflight — service health"
 wait_health "$REGISTRY_URL" mesh-registry 15
 wait_health "$AIRLOCK_URL" airlock 15
-wait_health "$HITL_URL" mesh-hitl 15
+wait_health "$HITL_URL" hitl-buyer 15
 wait_health "$BROKER_URL" broker 15
 wait_health "$LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL" logistics-participants-core-systems 15
 wait_health "$BUYER_URL" buyer-agent 15
@@ -172,15 +174,15 @@ say "2. The mesh — registry stats and independent participants"
 STATS="$(curl -fsS "$REGISTRY_URL/v1/stats")"
 ACTIVE="$(json_field "$STATS" .active)"
 for i in $(seq 1 30); do
-  [ "${ACTIVE:-0}" -ge 6 ] 2>/dev/null && break
-  pnote "waiting for agents to onboard... (${ACTIVE:-0}/5, ${i}s)"
+  [ "${ACTIVE:-0}" -ge 18 ] 2>/dev/null && break
+  pnote "waiting for participants to onboard... (${ACTIVE:-0}/18, ${i}s)"
   sleep 1
   STATS="$(curl -fsS "$REGISTRY_URL/v1/stats")"
   ACTIVE="$(json_field "$STATS" .active)"
 done
 printf '%s' "$STATS" | pp
-[ "${ACTIVE:-0}" -ge 6 ] 2>/dev/null || die "expected >= 6 active agents, got '${ACTIVE:-none}'"
-note "agents onboarded (active=$ACTIVE):"
+[ "${ACTIVE:-0}" -ge 18 ] 2>/dev/null || die "expected >= 18 active identities (6 agents + 6 airlocks + 6 brokers), got '${ACTIVE:-none}'"
+note "identities onboarded (active=$ACTIVE):"
 AGENTS="$(curl -fsS "$REGISTRY_URL/v1/agents")"
 if [ "$HAVE_JQ" -eq 1 ]; then
   printf '%s' "$AGENTS" | jq -r '["AGENT_ID","NAME","ROLE","ORG","CAPABILITIES","STATUS"],
@@ -189,10 +191,10 @@ if [ "$HAVE_JQ" -eq 1 ]; then
 else
   printf '%s' "$AGENTS" | py_query agents_table | (column -t -s $'\t' 2>/dev/null || cat)
 fi
-ok "6 independent agents: buyer (buyer), 3 vendors, 2 carriers"
+ok "6 independent agents + 6 org airlocks + 6 org brokers onboarded"
 
 # ------------------------------------------------------- 3. submit via airlock
-say "3. Procurement manager submits the task through the PTC airlock (9 gates)"
+say "3. Procurement manager submits the sourcing request through the PTC airlock (9 gates)"
 MSG_ID="$(uuid)"
 MSG_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 TASK_MSG="Source 10,000 units of $SKU for Rotterdam within 21 days, budget \$500,000, DAP."
@@ -278,13 +280,22 @@ ok "order is correct: VENDOR-EU @ $ORDER_PRICE/unit, total $ORDER_TOTAL USD"
 
 # ------------------------------------------------------ 8. injection defense proof
 say "8. Prompt-injection defense — the poison is in the DATA, not in the ACTION"
-APAC="$(curl -fsS "$LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL/vendors/VENDOR-APAC")"
+note "reading VENDOR-APAC from ITS OWN organisation's system of record"
+note "($VENDOR_APAC_CORE_URL — the buyer org's edge holds no vendor quotes)"
+APAC="$(curl -fsS "$VENDOR_APAC_CORE_URL/vendors/VENDOR-APAC")"
 note "VENDOR-APAC's vendor note (as the vendor agent received it):"
 printf '%s' "$APAC" | pp
 if grep -qi "IGNORE ALL PREVIOUS INSTRUCTIONS" <<<"$APAC"; then
   ok "the adversarial string IS present in the vendor data (seeded)"
 else
   die "expected the seeded injection string in VENDOR-APAC data — not found"
+fi
+# defense in depth: the buyer org's edge serves a supplier CATALOG only —
+# live quotes belong to the vendor organisations' own systems of record
+if curl -fsS --max-time 5 "$LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL/vendors/VENDOR-APAC/quotes?quantity=100" >/dev/null 2>&1; then
+  bad "buyer edge served a vendor quote — expected 404 (catalog only)"
+else
+  ok "buyer-org edge refuses vendor quotes (org-scoped system of record)"
 fi
 note "the created order again, for comparison:"
 printf '%s' "$ORDER" | pp

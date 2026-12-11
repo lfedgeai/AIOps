@@ -2,3 +2,7 @@ line-length = 100
 
 [lint]
 select = ["E", "F", "W", "I", "UP", "B"]
+
+[lint.per-file-ignores]
+# YAML f-string templates legitimately exceed 100 chars
+"platform/manifests/gen_manifests.py" = ["E501"]

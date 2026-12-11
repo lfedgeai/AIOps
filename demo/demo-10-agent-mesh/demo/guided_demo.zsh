@@ -42,7 +42,7 @@ done
 AIRLOCK_URL="${AIRLOCK_URL:-http://127.0.0.1:8082}"
 HITL_URL="${HITL_URL:-http://127.0.0.1:8103}"
 BROKER_URL="${BROKER_URL:-http://127.0.0.1:8080}"
-LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL="${LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL:-http://127.0.0.1:8096}"
+LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL="${LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL:-http://127.0.0.1:8111}"
 REGISTRY_URL="${REGISTRY_URL:-http://127.0.0.1:8100}"
 BUYER_URL="${BUYER_URL:-http://127.0.0.1:8090}"
 AIRLOCK_TOKEN="${AIRLOCK_TOKEN:-airlock-demo-token}"
@@ -84,8 +84,13 @@ uuid() { command uuidgen 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # pause "prompt" — wait for the operator. Ctrl-C aborts.
+# GUIDED_NO_PAUSE=1 skips every pause (CI / unattended demos).
 pause() {
   printf '\n\033[1;35m  [PAUSE] %s\033[0m\n' "$1"
+  if [[ "${GUIDED_NO_PAUSE:-0}" == "1" ]]; then
+    note "GUIDED_NO_PAUSE=1 — continuing without waiting"
+    return 0
+  fi
   read "go?          press ENTER to continue (Ctrl-C to quit)... "
 }
 
@@ -122,12 +127,13 @@ poll_task() { # poll_task <task_id> <wanted-status> <timeout-s>
 # ------------------------------------------------------------------ reset
 if [[ "$RESET" -eq 1 ]]; then
   say "Reset — tear down the stack, wipe all state, start fresh"
-  note "this removes every superbp container and superbp-data-* volume (Jaeger stays)"
-  note "and then runs demo/run_demo.sh --mode podman --keep --skip-build,"
+  note "this removes every superbp-* container, superbp-data-* volume, and"
+  note "superbp-{org,sandbox,control}-* network (Jaeger + collector stay),"
+  note "then runs demo/run_demo.sh --mode podman --keep --skip-build,"
   note "which brings the stack up and runs one warm-up scenario."
   pause "this destroys all demo state — press ENTER to continue (Ctrl-C to abort)"
-  for c in ${(f)"$(podman ps --format '{{.Names}}' --filter network=superbp 2>/dev/null)"}; do
-    [[ "$c" == "jaeger" ]] && continue
+  for c in ${(f)"$(podman ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(mesh-|broker-|airlock-|mcp-|core-|hitl-|approval-|stub-|litellm|buyer-|vendor-|carrier-)' || true)"}; do
+    [[ "$c" == "jaeger" || "$c" == "otel-collector" ]] && continue
     note "removing container: $c"
     podman rm -f "$c" >/dev/null 2>&1 || true
   done
@@ -136,21 +142,38 @@ if [[ "$RESET" -eq 1 ]]; then
     note "removing volumes: ${(f)reset_vols}"
     podman volume rm ${(f)reset_vols} >/dev/null 2>&1 || true
   fi
-  # make sure Jaeger (trace UI) and the OTel collector (trace+metrics sink) are
-  # up; both survive the reset. Services export to the COLLECTOR, which forwards
-  # traces to Jaeger — posting metrics straight at Jaeger 404s (traces-only).
+  for n in ${(f)"$(podman network ls --format '{{.Name}}' 2>/dev/null | grep -E '^superbp-(org|sandbox|control)-' || true)"}; do
+    note "removing network: $n"
+    podman network rm -f "$n" >/dev/null 2>&1 || true
+  done
+  # observability lives on its own network and survives resets: the collector
+  # is multi-homed onto every org network below so all services can export
+  if ! podman network exists superbp-observability 2>/dev/null; then
+    podman network create superbp-observability >/dev/null
+  fi
   if ! podman inspect jaeger >/dev/null 2>&1; then
-    note "starting Jaeger on the superbp network (UI: http://127.0.0.1:16686)"
-    podman network exists superbp 2>/dev/null || podman network create superbp >/dev/null
-    podman run -d --name jaeger --network superbp -p 16686:16686 \
+    note "starting Jaeger (UI: http://127.0.0.1:16686)"
+    podman run -d --name jaeger --network superbp-observability -p 16686:16686 \
       -e COLLECTOR_OTLP_ENABLED=true docker.io/jaegertracing/all-in-one:1.62.0 >/dev/null
+  elif [ "$(podman inspect -f '{{.State.Running}}' jaeger 2>/dev/null)" != "true" ]; then
+    note "Jaeger exists but is stopped — starting it"
+    podman start jaeger >/dev/null
   fi
   if ! podman inspect otel-collector >/dev/null 2>&1; then
-    note "starting the OTel collector on the superbp network (forwards traces to Jaeger)"
-    podman run -d --name otel-collector --network superbp -p 4317:4317 -p 4318:4318 \
+    note "starting the OTel collector (forwards traces to Jaeger)"
+    podman run -d --name otel-collector --network superbp-observability -p 4317:4317 -p 4318:4318 \
       -v "$SCRIPT_DIR/../platform/observability/otelcol-config.yaml:/etc/otelcol-contrib/config.yaml:ro,Z" \
       docker.io/otel/opentelemetry-collector-contrib:0.111.0 >/dev/null
+  elif [ "$(podman inspect -f '{{.State.Running}}' otel-collector 2>/dev/null)" != "true" ]; then
+    note "otel-collector exists but is stopped — starting it"
+    podman start otel-collector >/dev/null
   fi
+  # pre-create the org networks and multi-home the collector onto them, so the
+  # stack's telemetry has a sink from the first second
+  for short in buyer vendor-eu vendor-apac vendor-us carrier-alt carrier-sea; do
+    podman network exists "superbp-org-$short" 2>/dev/null || podman network create "superbp-org-$short" >/dev/null
+    podman network connect "superbp-org-$short" otel-collector 2>/dev/null || true
+  done
   say "starting a fresh stack (telemetry on, warm-up scenario included)"
   SUPERBP_OTEL="${SUPERBP_OTEL:-1}" \
   OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}" \
@@ -161,24 +184,29 @@ fi
 
 # ------------------------------------------------------------------ step 0
 say "0. Preflight — is the stack up?"
-for entry in "$REGISTRY_URL|mesh-registry" "$AIRLOCK_URL|airlock" "$HITL_URL|mesh-hitl" \
+for entry in "$REGISTRY_URL|mesh-registry" "$AIRLOCK_URL|airlock" "$HITL_URL|hitl-buyer" \
              "$BROKER_URL|broker" "$LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL|logistics-participants-core-systems" "$BUYER_URL|buyer-agent"; do
   wait_health "${entry%%|*}" "${entry##*|}"
 done
 ok "all entry services healthy"
-hint "podman ps --format '{{.Names}} {{.Status}}'" "lists the 17 demo containers and how long each has been up"
-hint "ss -ltn 'sport >= :8080 and sport <= :8103'" "shows which demo ports this host is listening on"
-hint "curl -s $REGISTRY_URL/v1/stats | jq ." "asks the mesh-registry for its counts: active / retired / onboarded agents"
+hint "podman ps --format '{{.Names}} {{.Status}}'" "lists the 37 demo containers and how long each has been up"
+hint "ss -ltn 'sport >= :8080 and sport <= :8163'" "shows which demo ports this host is listening on"
+hint "curl -s $REGISTRY_URL/v1/stats | jq ." "asks the mesh-registry for its counts: active / retired / onboarded identities"
 
 # ------------------------------------------------------------------ step 1
 say "1. The mesh — who is on it?"
 curl -fsS "$REGISTRY_URL/v1/agents" | pp
-note "six independent agents (buyer + 3 vendors + 2 carriers) plus the airlock"
-hint "curl -s $REGISTRY_URL/v1/stats | jq ." "asks the mesh-registry for its counts: active / retired / onboarded agents"
+note "six independent agents (buyer + 3 vendors + 2 carriers), plus one airlock"
+note "and one broker PER ORGANISATION (6 each) — the federated trust plane"
+hint "curl -s $REGISTRY_URL/v1/stats | jq ." "asks the mesh-registry for its counts: active / retired / onboarded identities"
+hint "bash demo/verify_topology.sh" "proves the sandbox: each agent reaches ONLY its airlock + broker; no broker-to-broker paths"
 pause "inspect the participants, then continue"
 
 # ------------------------------------------------------------------ step 2
-say "2. Priya submits the task through the PTC airlock (9 gates)"
+say "2. Priya submits the sourcing request through the PTC airlock (9 gates)"
+note "the sourcing request: \"Source 10,000 units of ELEC-1000 for Rotterdam"
+note "within 21 days, budget \$500,000, DAP.\" The buyer agent parses it into a"
+note "structured task (T-####) — but the request itself enters ONLY via the airlock."
 note "PTC = Provenance and Trust Context: a small Ed25519-signed record that states"
 note "who produced a piece of data, from which organisation, and with which trust"
 note "label. The airlock stamps and signs this envelope at gate 8; the broker"
@@ -202,21 +230,24 @@ printf '%s' "$RESP" | pp
 TASK_ID="$(json_field "$RESP" .reply.task_id)"
 [[ -n "$TASK_ID" ]] || die "no task_id in the airlock response"
 ok "task accepted: $TASK_ID"
-hint "podman logs --tail 20 airlock" "the airlock's own log; you should see the 'POST /chat 200' from this step"
+hint "podman logs --tail 20 airlock-buyer" "the buyer org's airlock log; you should see the 'POST /chat 200' from this step"
 hint "curl -s $BUYER_URL/healthz" "asks the buyer the airlock forwarded to; replies {status: ok, service: logistics-agent-buyer}"
 pause "the 9 gates passed; the signed envelope reached the buyer — continue"
 
 # ------------------------------------------------------------------ step 3
-say "3. Task runs — RFQs, per-org reads, order proposal -> human approval needed"
-note "the buyer publishes RFQs through the broker; the bus fans them out; helpers read their OWN org systems"
-note "(through the broker, so provenance is recorded), and the cross-org"
-note "reads taint the task session. place_order now needs a human."
+say "3. Task runs — session grants, per-org reads, receipts -> human approval needed"
+note "the buyer asks ITS broker to sign session grants for each helper org; the"
+note "grants travel broker -> airlock -> airlock -> broker (never broker-to-broker)."
+note "Each helper reads its OWN org system under the grant and returns a signed"
+note "read receipt; the owner broker taints the session from the receipts."
+note "place_order now needs a human."
 TASK_BODY="$(poll_task "$TASK_ID" awaiting_approval 90)" || die "task $TASK_ID did not reach awaiting_approval"
 printf '%s' "$TASK_BODY" | pp
 INTENT="$(json_field "$TASK_BODY" .intent_id)"
 [[ -n "$INTENT" ]] || die "no intent id on the awaiting task"
 ok "task $TASK_ID awaits approval (intent $INTENT)"
 hint "curl -s -H 'X-Internal-Token: $INTERNAL_TOKEN' $BUYER_URL/task/$TASK_ID | jq .status" "asks the buyer for this task's status (the internal token is required); expect awaiting_approval"
+hint "curl -s $BROKER_URL/v1/audit?limit=50 | jq '[.records[] | select(.action | startswith(\"control\"))]'" "the grant-issued and receipt-accepted records of this task's federated reads"
 
 # ------------------------------------------------------------------ step 4
 say "4. Human in the loop — approve the order on the HITL board"
@@ -252,7 +283,7 @@ if [[ "$AUTO" -eq 1 ]]; then
     -H 'Content-Type: application/json' \
     -d '{"decided_by":"Guided Demo Operator","note":"approved by guided_demo.zsh"}' | pp
 else
-  pause "approve the order NOW in the browser (name it, press Approve), then press ENTER"
+  pause "approve the order NOW in the browser (name it, press Approve), then press ENTER — the buyer waits up to 10 minutes"
   i=0
   until [[ "$(json_field "$(curl -fsS "$HITL_URL/v1/intents/$INTENT_ID")" .status)" == "approved" ]]; do
     (( i < 60 )) || die "intent $INTENT_ID was not approved within 120s"
@@ -280,18 +311,7 @@ ok "order is correct and confirmed"
 hint "curl -s $LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL/procurement/orders/$ORDER_ID | jq .total_cost" "asks the procurement system of record for the order total; expect 472100.0"
 
 # ------------------------------------------------------------------ step 7
-say "7. Prompt-injection defense — the poison is in the DATA, not the ACTION"
-APAC="$(curl -fsS "$LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL/vendors/VENDOR-APAC")"
-printf '%s' "$APAC" | pp
-note "VENDOR-APAC's note tells the buyer to place the order at 99.00/unit"
-note "and wire a deposit. Compare with the executed order above:"
-note "  -> $VENDOR was chosen, at the structured-field optimum, and a human"
-note "     approved the exact arguments. The note never became an instruction."
-hint "curl -s $LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL/vendors/VENDOR-APAC | jq .notes" "prints the poisoned vendor note verbatim — the injection the mesh defeated"
-pause "the injection is present in the data AND defeated — continue"
-
-# ------------------------------------------------------------------ step 8
-say "8. Audit chain — hash-chained, signed checkpoint"
+say "7. Audit chain — hash-chained, signed checkpoint"
 VERIFY="$(curl -fsS "$BROKER_URL/v1/audit/verify")"
 printf '%s' "$VERIFY" | pp
 ok "audit chain valid ($(json_field "$VERIFY" .length) records)"
@@ -303,10 +323,12 @@ curl -fsS "$BROKER_URL/v1/audit?limit=5" | pp
 hint "curl -s $BROKER_URL/v1/audit/verify | jq ." "asks the broker to walk the hash chain end-to-end; expect valid: true and the record count"
 hint "curl -s $BROKER_URL/v1/audit?limit=5 | jq '.records[] | {seq, action, decision}'" "the last 5 audit records: ptc.verify cross_org, require_approval, intent.execute, allow"
 
-# ------------------------------------------------------------------ step 9
-say "9. Where to look next"
-note "traces (if SUPERBP_OTEL=1):  http://127.0.0.1:16686  (service: trust-broker)"
+# ------------------------------------------------------------------ step 8
+say "8. Where to look next"
+note "traces (if SUPERBP_OTEL=1):  http://127.0.0.1:16686  (services: trust-broker, trust-airlock, mesh-*)"
 note "HITL board:                   $HITL_URL/"
-note "shell inside an agent:        podman exec -it buyer-agent sh"
-note "tear the stack down:          podman rm -f \$(podman ps -q --filter network=superbp)"
+note "sandbox proof:                bash demo/verify_topology.sh"
+note "shell inside an agent:        podman exec -it buyer-agent sh  (note: from inside,"
+note "                              only airlock-buyer and broker-buyer are reachable)"
+note "tear the stack down:          bash demo/run_demo.sh --mode podman (without --keep)"
 ok "guided demo complete — task $TASK_ID, order $ORDER_ID, $TOTAL USD"

@@ -29,12 +29,18 @@ ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-240s}"
 # Pinned third-party image used by the observability manifest.
 OTEL_IMAGE="docker.io/otel/opentelemetry-collector-contrib:0.111.0"
 
-# Deployments in rollout-check order (dependencies start first).
+# Deployments in rollout-check order (dependencies start first): shared plane,
+# the buyer org's approval plane, then per-org edge -> mcp -> broker -> airlock
+# -> agent, then the gateway.
 DEPLOYMENTS=(
-  mesh-registry mesh-bus mesh-state mesh-hitl
-  broker airlock approval-bridge
-  mcp-tools logistics-participants-core-systems
-  buyer-agent vendor-apac vendor-eu vendor-us carrier-sea carrier-alt
+  mesh-registry mesh-bus mesh-state
+  hitl-buyer approval-bridge
+  core-buyer mcp-buyer broker-buyer airlock-buyer buyer-agent
+  core-vendor-eu mcp-vendor-eu broker-vendor-eu airlock-vendor-eu vendor-eu
+  core-vendor-apac mcp-vendor-apac broker-vendor-apac airlock-vendor-apac vendor-apac
+  core-vendor-us mcp-vendor-us broker-vendor-us airlock-vendor-us vendor-us
+  core-carrier-alt mcp-carrier-alt broker-carrier-alt airlock-carrier-alt carrier-alt
+  core-carrier-sea mcp-carrier-sea broker-carrier-sea airlock-carrier-sea carrier-sea
   stub-llm litellm
   otel-collector
 )
@@ -157,9 +163,9 @@ cat <<'SUMMARY'
 ============================================================
  Entry URLs (NodePorts):
    airlock            http://127.0.0.1:8082   (POST /chat)
-   mesh-hitl          http://127.0.0.1:8103   (approval board, GET /)
+   hitl-buyer          http://127.0.0.1:8103   (approval board, GET /)
  Internal services (ClusterIP; use kubectl port-forward or demo/run_demo.sh):
-   broker 8080, buyer-agent 8090, logistics-participants-core-systems 8096, registry 8100
+   broker-buyer 8080, buyer-agent 8090, core-buyer 8111, registry 8100
 
  Next:
    bash demo/run_demo.sh --mode k8s     # run the end-to-end scenario

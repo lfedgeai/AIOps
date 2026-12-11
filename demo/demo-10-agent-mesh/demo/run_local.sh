@@ -107,11 +107,13 @@ start_service() {
   wait_health "$port" "$name" || exit 1
 }
 
-say "Agent Mesh local-process stack"
+say "Agent Mesh local-process stack (federated topology)"
 if command -v ss >/dev/null 2>&1; then
   BUSY=0
-  for port in 8080 8082 8084 8090 8091 8092 8093 8094 8095 8096 8097 8099 \
-              8100 8101 8102 8103 4000; do
+  for port in 8080 8082 8084 8090 8091 8092 8093 8094 8097 8099 \
+              8100 8101 8102 8103 4000 8110 8111 8120 8121 8122 8123 \
+              8130 8131 8132 8133 8140 8141 8142 8143 8150 8151 8152 8153 \
+              8160 8161 8162 8163; do
     if ss -ltn "sport = :$port" 2>/dev/null | grep -q LISTEN; then
       echo "run_local.sh: port $port is already in use" >&2
       BUSY=1
@@ -127,6 +129,9 @@ note "python : $PYTHON"
 note "data   : demo/data-local/<service>/"
 note "logs   : demo/logs/<service>.log"
 note "otel   : SUPERBP_OTEL=${SUPERBP_OTEL:-0} (set 1 + start a collector to trace)"
+note "note   : local processes share localhost — the podman mode enforces the"
+note "        agent sandbox (airlock+broker only) at L3; here it is enforced"
+note "        by the agents having no credentials for anything else."
 
 # ------------------------------------------------------------- resolve modules
 say "resolving service modules"
@@ -155,32 +160,16 @@ TARGET_LOGISTICS_AGENT="$(resolve_target logistics-agents \
   superbp_logistics_agent.app)" || exit 1
 
 # ------------------------------------------------------------------ mesh plane
-say "starting mesh control plane"
+say "starting the shared mesh plane"
 start_service mesh-registry 8100 "$TARGET_MESH_REGISTRY" ENROLLMENT_SECRET=demo-enroll
 start_service mesh-bus 8101 "$TARGET_MESH_BUS" \
   ADMIN_TOKEN=mesh-admin \
   BUS_EGRESS_TOKEN=bus-egress-demo-token \
-  BUS_REQUIRE_EGRESS=1 \
-  BROKER_IDENTITY_URL=http://127.0.0.1:8080
+  BUS_REQUIRE_EGRESS=1
 start_service mesh-state 8102 "$TARGET_MESH_STATE"
-start_service mesh-hitl 8103 "$TARGET_MESH_HITL"
-
-# ---------------------------------------------------------------- trust plane
-say "starting trust plane + logistics edge"
-start_service logistics-participants-core-systems 8096 "$TARGET_LOGISTICS_PARTICIPANTS_CORE_SYSTEMS" \
-  SUPERBP_SEED=1 CORE_SYSTEMS_TOKEN=demo-edge
-start_service mcp-tools 8095 "$TARGET_MCP_TOOLS" \
-  MCP_TOOLS_TOKEN=demo-mcp CORE_SYSTEMS_TOKEN=demo-edge \
-  CORE_SYSTEMS_URL=http://127.0.0.1:8096
-start_service broker 8080 "$TARGET_BROKER" \
-  ADMIN_TOKEN=mesh-admin BRIDGE_TOKEN=demo-bridge MCP_TOOLS_TOKEN=demo-mcp \
-  MESH_BUS_URL=http://127.0.0.1:8101 BUS_EGRESS_TOKEN=bus-egress-demo-token
-start_service airlock 8082 "$TARGET_AIRLOCK" \
-  AIRLOCK_TOKEN=airlock-demo-token \
-  AIRLOCK_UPSTREAM_URL=http://127.0.0.1:8090 \
-  MESH_REGISTRY_URL=http://127.0.0.1:8100 ENROLLMENT_SECRET=demo-enroll \
-  TRUST_MAP=priya=human
-start_service approval-bridge 8084 "$TARGET_APPROVAL_BRIDGE" BRIDGE_TOKEN=demo-bridge
+start_service hitl-buyer 8103 "$TARGET_MESH_HITL"
+start_service approval-bridge 8084 "$TARGET_APPROVAL_BRIDGE" \
+  BRIDGE_TOKEN=demo-bridge BROKER_URL=http://127.0.0.1:8080
 
 # ------------------------------------------------------------- gateway (LLM)
 say "starting the model gateway"
@@ -205,33 +194,81 @@ else
   note "agents fall back to deterministic narration (superbp_common.llm fallback)."
 fi
 
-# ---------------------------------------------------------------- agent plane
-say "starting six independent agents (buyer + 3 vendors + 2 carriers)"
-AGENT_ENV=(
-  ENROLLMENT_SECRET=demo-enroll
-  INTERNAL_API_TOKEN=demo-internal
-  AIRLOCK_REQUIRE_SIGNATURE=1
-  SUPERBP_LLM_URL=http://127.0.0.1:4000
-  SUPERBP_LLM_MODEL=stub-1
+# ------------------------------------------------- per-org trust + tools plane
+# org|short|toolset|agent-name|profile|agent-port|airlock|broker|mcp|edge
+ORGS=(
+  "buyer-org|buyer|buyer|buyer-agent|BUYER-1|8090|8082|8080|8110|8111"
+  "vendor-eu-org|vendor-eu|vendor|vendor-eu|VENDOR-EU|8093|8120|8121|8122|8123"
+  "vendor-apac-org|vendor-apac|vendor|vendor-apac|VENDOR-APAC|8091|8130|8131|8132|8133"
+  "vendor-us-org|vendor-us|vendor|vendor-us|VENDOR-US|8097|8140|8141|8142|8143"
+  "carrier-alt-org|carrier-alt|carrier|carrier-alt|CARRIER-ALT|8094|8150|8151|8152|8153"
+  "carrier-sea-org|carrier-sea|carrier|carrier-sea|CARRIER-SEA|8092|8160|8161|8162|8163"
 )
-start_service buyer-agent 8090 "$TARGET_LOGISTICS_AGENT" \
-  "${AGENT_ENV[@]}" AGENT_ROLE=buyer AGENT_NAME=buyer-agent \
-  AGENT_PROFILE=BUYER-1 AGENT_ORG=buyer-org
-start_service vendor-apac 8091 "$TARGET_LOGISTICS_AGENT" \
-  "${AGENT_ENV[@]}" AGENT_ROLE=vendor AGENT_NAME=vendor-apac \
-  AGENT_PROFILE=VENDOR-APAC AGENT_ORG=vendor-apac-org
-start_service carrier-sea 8092 "$TARGET_LOGISTICS_AGENT" \
-  "${AGENT_ENV[@]}" AGENT_ROLE=carrier AGENT_NAME=carrier-sea \
-  AGENT_PROFILE=CARRIER-SEA AGENT_ORG=carrier-sea-org
-start_service vendor-eu 8093 "$TARGET_LOGISTICS_AGENT" \
-  "${AGENT_ENV[@]}" AGENT_ROLE=vendor AGENT_NAME=vendor-eu \
-  AGENT_PROFILE=VENDOR-EU AGENT_ORG=vendor-eu-org
-start_service vendor-us 8097 "$TARGET_LOGISTICS_AGENT" \
-  "${AGENT_ENV[@]}" AGENT_ROLE=vendor AGENT_NAME=vendor-us \
-  AGENT_PROFILE=VENDOR-US AGENT_ORG=vendor-us-org
-start_service carrier-alt 8094 "$TARGET_LOGISTICS_AGENT" \
-  "${AGENT_ENV[@]}" AGENT_ROLE=carrier AGENT_NAME=carrier-alt \
-  AGENT_PROFILE=CARRIER-ALT AGENT_ORG=carrier-alt-org
+org_field() { echo "$1" | cut -d'|' -f"$(($2 + 1))"; }
+CONTROL_PEERS=""
+for row in "${ORGS[@]}"; do
+  entry="$(org_field "$row" 0)=http://127.0.0.1:$(org_field "$row" 6)"
+  if [ -z "$CONTROL_PEERS" ]; then CONTROL_PEERS="$entry"; else CONTROL_PEERS="$CONTROL_PEERS,$entry"; fi
+done
+
+say "starting per-org edge → mcp-tools → broker → airlock (6 organisations)"
+for row in "${ORGS[@]}"; do
+  org="$(org_field "$row" 0)"; short="$(org_field "$row" 1)"; toolset="$(org_field "$row" 2)"
+  agent_name="$(org_field "$row" 3)"; agent_port="$(org_field "$row" 5)"
+  airlock_port="$(org_field "$row" 6)"; broker_port="$(org_field "$row" 7)"
+  mcp_port="$(org_field "$row" 8)"; edge_port="$(org_field "$row" 9)"
+
+  start_service "core-$short" "$edge_port" "$TARGET_LOGISTICS_PARTICIPANTS_CORE_SYSTEMS" \
+    SUPERBP_SEED=1 EDGE_ORG="$org" CORE_SYSTEMS_TOKEN="demo-edge-$short"
+  start_service "mcp-$short" "$mcp_port" "$TARGET_MCP_TOOLS" \
+    MCP_TOOLSET="$toolset" MCP_TOOLS_TOKEN="demo-mcp-$short" \
+    CORE_SYSTEMS_TOKEN="demo-edge-$short" \
+    LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL="http://127.0.0.1:$edge_port"
+  start_service "broker-$short" "$broker_port" "$TARGET_BROKER" \
+    BROKER_ORG="$org" AGENT_NAME="broker-$short" BROKER_TOOLSET="$toolset" \
+    ADMIN_TOKEN="admin-$short" BRIDGE_TOKEN=demo-bridge \
+    MCP_TOOLS_URL="http://127.0.0.1:$mcp_port" MCP_TOOLS_TOKEN="demo-mcp-$short" \
+    AIRLOCK_URL="http://127.0.0.1:$airlock_port" AIRLOCK_CONTROL_TOKEN="demo-control-$short" \
+    MESH_REGISTRY_URL=http://127.0.0.1:8100 ENROLLMENT_SECRET=demo-enroll \
+    MESH_BUS_URL=http://127.0.0.1:8101 BUS_EGRESS_TOKEN=bus-egress-demo-token \
+    SUPERBP_LLM_URL=http://127.0.0.1:4000 SUPERBP_LLM_API_KEY="${SUPERBP_LLM_API_KEY}"
+  airlock_token="airlock-$short-token"
+  airlock_env=(
+    AIRLOCK_ORG="$org" AGENT_NAME="airlock-$short"
+    AIRLOCK_TOKEN="$airlock_token"
+    AIRLOCK_BROKER_URL="http://127.0.0.1:$broker_port"
+    AIRLOCK_CONTROL_TOKEN="demo-control-$short"
+    AIRLOCK_CONTROL_PEERS="$CONTROL_PEERS"
+    ENROLLMENT_SECRET=demo-enroll
+    TRUST_MAP=
+  )
+  if [ "$short" = "buyer" ]; then
+    airlock_env+=(AIRLOCK_UPSTREAM_URL="http://127.0.0.1:8090" TRUST_MAP=priya=human AIRLOCK_TOKEN=airlock-demo-token)
+  fi
+  start_service "airlock-$short" "$airlock_port" "$TARGET_AIRLOCK" "${airlock_env[@]}"
+done
+
+# ---------------------------------------------------------------- agent plane
+say "starting the six agents (each pointing at its OWN org's broker)"
+for row in "${ORGS[@]}"; do
+  org="$(org_field "$row" 0)"; short="$(org_field "$row" 1)"; role="$(org_field "$row" 2)"
+  agent_name="$(org_field "$row" 3)"; profile="$(org_field "$row" 4)"
+  agent_port="$(org_field "$row" 5)"; broker_port="$(org_field "$row" 7)"
+  agent_env=(
+    ENROLLMENT_SECRET=demo-enroll
+    BROKER_URL="http://127.0.0.1:$broker_port"
+    SUPERBP_LLM_URL="http://127.0.0.1:$broker_port/v1/relay/llm"
+    SUPERBP_LLM_MODEL=stub-1
+    AGENT_ROLE="$role" AGENT_NAME="$agent_name"
+    AGENT_PROFILE="$profile" AGENT_ORG="$org"
+  )
+  if [ "$short" = "buyer" ]; then
+    agent_env+=(INTERNAL_API_TOKEN=demo-internal AIRLOCK_REQUIRE_SIGNATURE=1)
+  fi
+  # the buyer waits up to ten minutes for the human decision
+  agent_env+=(APPROVAL_TIMEOUT_SECONDS=600)
+  start_service "$agent_name" "$agent_port" "$TARGET_LOGISTICS_AGENT" "${agent_env[@]}"
+done
 
 say "stack up — running the scenario"
 STATUS=0

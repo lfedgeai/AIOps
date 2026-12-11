@@ -1,0 +1,162 @@
+# platform/openshell/values.example.yaml — OpenShell sandbox values for the
+# six logistics agents (example; adapt to the chart version you pin).
+#
+# The sandbox contract (platform/sandbox/agents.json): each agent reaches ONLY
+# its own organisation's airlock and broker. Registry discovery, bus inbox,
+# mesh-state, heartbeats, and LLM calls go through the org broker's
+# /v1/relay/* endpoints; the airlock is the buyer's inbound /chat ingress.
+#
+# Keep the env blocks in sync with platform/manifests/20-org-*.yaml (generated
+# from the same agents.json).
+sandboxes:
+  buyer-agent:
+    image: localhost/superbp/logistics-agent:0.2.0
+    command: >-
+      sh -c 'exec python -m uvicorn logistics_agents.app:app --host 0.0.0.0 --port "$PORT"'
+    env:
+      PORT: "8090"
+      AGENT_ROLE: buyer
+      AGENT_NAME: buyer-agent
+      AGENT_PROFILE: BUYER-1
+      AGENT_ORG: buyer-org
+      BROKER_URL: http://broker-buyer:8080
+      SUPERBP_LLM_URL: http://broker-buyer:8080/v1/relay/llm
+      SUPERBP_LLM_MODEL: stub-1
+      SUPERBP_LLM_API_KEY: sk-superbp-demo
+      ENROLLMENT_SECRET: demo-enroll
+      INTERNAL_API_TOKEN: demo-internal
+      AIRLOCK_REQUIRE_SIGNATURE: "1"
+      SUPERBP_OTEL: "0"
+      SUPERBP_DATA_DIR: /data
+    egress:
+      allow:
+        - http://airlock-buyer:8082
+        - http://broker-buyer:8080
+      denyAllElse: true
+    ports:
+      - 8090
+
+  vendor-eu:
+    image: localhost/superbp/logistics-agent:0.2.0
+    command: >-
+      sh -c 'exec python -m uvicorn logistics_agents.app:app --host 0.0.0.0 --port "$PORT"'
+    env:
+      PORT: "8093"
+      AGENT_ROLE: vendor
+      AGENT_NAME: vendor-eu
+      AGENT_PROFILE: VENDOR-EU
+      AGENT_ORG: vendor-eu-org
+      BROKER_URL: http://broker-vendor-eu:8121
+      SUPERBP_LLM_URL: http://broker-vendor-eu:8121/v1/relay/llm
+      SUPERBP_LLM_MODEL: stub-1
+      SUPERBP_LLM_API_KEY: sk-superbp-demo
+      ENROLLMENT_SECRET: demo-enroll
+      SUPERBP_OTEL: "0"
+      SUPERBP_DATA_DIR: /data
+    egress:
+      allow:
+        - http://airlock-vendor-eu:8120
+        - http://broker-vendor-eu:8121
+      denyAllElse: true
+    ports:
+      - 8093
+
+  vendor-apac:
+    image: localhost/superbp/logistics-agent:0.2.0
+    command: >-
+      sh -c 'exec python -m uvicorn logistics_agents.app:app --host 0.0.0.0 --port "$PORT"'
+    env:
+      PORT: "8091"
+      AGENT_ROLE: vendor
+      AGENT_NAME: vendor-apac
+      AGENT_PROFILE: VENDOR-APAC
+      AGENT_ORG: vendor-apac-org
+      BROKER_URL: http://broker-vendor-apac:8131
+      SUPERBP_LLM_URL: http://broker-vendor-apac:8131/v1/relay/llm
+      SUPERBP_LLM_MODEL: stub-1
+      SUPERBP_LLM_API_KEY: sk-superbp-demo
+      ENROLLMENT_SECRET: demo-enroll
+      SUPERBP_OTEL: "0"
+      SUPERBP_DATA_DIR: /data
+    egress:
+      allow:
+        - http://airlock-vendor-apac:8130
+        - http://broker-vendor-apac:8131
+      denyAllElse: true
+    ports:
+      - 8091
+
+  vendor-us:
+    image: localhost/superbp/logistics-agent:0.2.0
+    command: >-
+      sh -c 'exec python -m uvicorn logistics_agents.app:app --host 0.0.0.0 --port "$PORT"'
+    env:
+      PORT: "8097"
+      AGENT_ROLE: vendor
+      AGENT_NAME: vendor-us
+      AGENT_PROFILE: VENDOR-US
+      AGENT_ORG: vendor-us-org
+      BROKER_URL: http://broker-vendor-us:8141
+      SUPERBP_LLM_URL: http://broker-vendor-us:8141/v1/relay/llm
+      SUPERBP_LLM_MODEL: stub-1
+      SUPERBP_LLM_API_KEY: sk-superbp-demo
+      ENROLLMENT_SECRET: demo-enroll
+      SUPERBP_OTEL: "0"
+      SUPERBP_DATA_DIR: /data
+    egress:
+      allow:
+        - http://airlock-vendor-us:8140
+        - http://broker-vendor-us:8141
+      denyAllElse: true
+    ports:
+      - 8097
+
+  carrier-alt:
+    image: localhost/superbp/logistics-agent:0.2.0
+    command: >-
+      sh -c 'exec python -m uvicorn logistics_agents.app:app --host 0.0.0.0 --port "$PORT"'
+    env:
+      PORT: "8094"
+      AGENT_ROLE: carrier
+      AGENT_NAME: carrier-alt
+      AGENT_PROFILE: CARRIER-ALT
+      AGENT_ORG: carrier-alt-org
+      BROKER_URL: http://broker-carrier-alt:8151
+      SUPERBP_LLM_URL: http://broker-carrier-alt:8151/v1/relay/llm
+      SUPERBP_LLM_MODEL: stub-1
+      SUPERBP_LLM_API_KEY: sk-superbp-demo
+      ENROLLMENT_SECRET: demo-enroll
+      SUPERBP_OTEL: "0"
+      SUPERBP_DATA_DIR: /data
+    egress:
+      allow:
+        - http://airlock-carrier-alt:8150
+        - http://broker-carrier-alt:8151
+      denyAllElse: true
+    ports:
+      - 8094
+
+  carrier-sea:
+    image: localhost/superbp/logistics-agent:0.2.0
+    command: >-
+      sh -c 'exec python -m uvicorn logistics_agents.app:app --host 0.0.0.0 --port "$PORT"'
+    env:
+      PORT: "8092"
+      AGENT_ROLE: carrier
+      AGENT_NAME: carrier-sea
+      AGENT_PROFILE: CARRIER-SEA
+      AGENT_ORG: carrier-sea-org
+      BROKER_URL: http://broker-carrier-sea:8161
+      SUPERBP_LLM_URL: http://broker-carrier-sea:8161/v1/relay/llm
+      SUPERBP_LLM_MODEL: stub-1
+      SUPERBP_LLM_API_KEY: sk-superbp-demo
+      ENROLLMENT_SECRET: demo-enroll
+      SUPERBP_OTEL: "0"
+      SUPERBP_DATA_DIR: /data
+    egress:
+      allow:
+        - http://airlock-carrier-sea:8160
+        - http://broker-carrier-sea:8161
+      denyAllElse: true
+    ports:
+      - 8092

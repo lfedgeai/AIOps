@@ -1,0 +1,98 @@
+{
+  "comment": [
+    "Declarative sandbox profiles for the six logistics agents (OpenShell-style).",
+    "Each agent runs in a sandbox whose ONLY reachable peers are its own",
+    "organisation's airlock and broker. The podman deployment enforces this at",
+    "L3 (network superbp-sandbox-<short>); the k8s deployment enforces it with",
+    "NetworkPolicy + OpenShell sandbox values (platform/openshell/).",
+    "demo/verify_topology.sh cross-checks a running stack against this file."
+  ],
+  "egress_policy": {
+    "allow": ["airlock", "broker"],
+    "deny": [
+      "mesh-bus", "mesh-registry", "mesh-state", "mesh-hitl", "approval-bridge",
+      "mcp-tools", "core-systems", "llm-gateway", "foreign-orgs"
+    ],
+    "note": "registry discovery, bus inbox, mesh-state, heartbeats, and LLM calls are relayed by the org broker (/v1/relay/*); the airlock is the inbound /chat ingress for the buyer"
+  },
+  "orgs": {
+    "buyer-org": {
+      "short": "buyer",
+      "toolset": "buyer",
+      "agent": "buyer-agent",
+      "profile": "BUYER-1",
+      "agent_port": 8090,
+      "airlock": "airlock-buyer",
+      "airlock_port": 8082,
+      "broker": "broker-buyer",
+      "broker_port": 8080,
+      "mcp_port": 8110,
+      "edge_port": 8111
+    },
+    "vendor-eu-org": {
+      "short": "vendor-eu",
+      "toolset": "vendor",
+      "agent": "vendor-eu",
+      "profile": "VENDOR-EU",
+      "agent_port": 8093,
+      "airlock": "airlock-vendor-eu",
+      "airlock_port": 8120,
+      "broker": "broker-vendor-eu",
+      "broker_port": 8121,
+      "mcp_port": 8122,
+      "edge_port": 8123
+    },
+    "vendor-apac-org": {
+      "short": "vendor-apac",
+      "toolset": "vendor",
+      "agent": "vendor-apac",
+      "profile": "VENDOR-APAC",
+      "agent_port": 8091,
+      "airlock": "airlock-vendor-apac",
+      "airlock_port": 8130,
+      "broker": "broker-vendor-apac",
+      "broker_port": 8131,
+      "mcp_port": 8132,
+      "edge_port": 8133
+    },
+    "vendor-us-org": {
+      "short": "vendor-us",
+      "toolset": "vendor",
+      "agent": "vendor-us",
+      "profile": "VENDOR-US",
+      "agent_port": 8097,
+      "airlock": "airlock-vendor-us",
+      "airlock_port": 8140,
+      "broker": "broker-vendor-us",
+      "broker_port": 8141,
+      "mcp_port": 8142,
+      "edge_port": 8143
+    },
+    "carrier-alt-org": {
+      "short": "carrier-alt",
+      "toolset": "carrier",
+      "agent": "carrier-alt",
+      "profile": "CARRIER-ALT",
+      "agent_port": 8094,
+      "airlock": "airlock-carrier-alt",
+      "airlock_port": 8150,
+      "broker": "broker-carrier-alt",
+      "broker_port": 8151,
+      "mcp_port": 8152,
+      "edge_port": 8153
+    },
+    "carrier-sea-org": {
+      "short": "carrier-sea",
+      "toolset": "carrier",
+      "agent": "carrier-sea",
+      "profile": "CARRIER-SEA",
+      "agent_port": 8092,
+      "airlock": "airlock-carrier-sea",
+      "airlock_port": 8160,
+      "broker": "broker-carrier-sea",
+      "broker_port": 8161,
+      "mcp_port": 8162,
+      "edge_port": 8163
+    }
+  }
+}
