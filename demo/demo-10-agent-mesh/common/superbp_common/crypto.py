@@ -117,6 +117,28 @@ def verify_ptc(public_b64: str, env: PTCEnvelope) -> bool:
     return verify_bytes(public_b64, env.signature, ptc_signing_bytes(env))
 
 
+# ---------------------------------------------------------------- control models
+
+
+def control_signing_bytes(model: Any) -> bytes:
+    """Canonical bytes covered by a control-model signature (SessionGrant /
+    ReadReceipt): every field except ``signature``."""
+    return canonical_json(model.model_dump(exclude={"signature"}))
+
+
+def sign_control(private_b64: str, model: Any) -> Any:
+    """Sign a control model in place with the issuer's Ed25519 key."""
+    model.signature = sign_bytes(private_b64, control_signing_bytes(model))
+    return model
+
+
+def verify_control(public_b64: str, model: Any) -> bool:
+    """Verify a control-model signature; unsigned or malformed models fail."""
+    if not getattr(model, "signature", ""):
+        return False
+    return verify_bytes(public_b64, model.signature, control_signing_bytes(model))
+
+
 # ---------------------------------------------------------------- p2p sealing
 
 

@@ -40,9 +40,19 @@ AGENTS: dict[str, AgentRecord] = {
     "agent-b": _record("agent-b", "tel", "helper", PUB_B, AgentStatus.active),
     "agent-d": _record("agent-d", "observer", "helper", PUB_D, AgentStatus.active),
     "agent-c": _record("agent-c", "retired-one", "helper", PUB_C, AgentStatus.retired),
+    "broker-one": _record("broker-one", "broker-one", "broker", PUB_BROKER, AgentStatus.active),
+    "broker-old": _record("broker-old", "broker-old", "broker", PUB_C, AgentStatus.retired),
 }
 
 TOKENS = {"tok-a": "agent-a", "tok-b": "agent-b", "tok-d": "agent-d", "tok-c": "agent-c"}
+
+
+def _fake_broker_public_key(broker_agent_id: str) -> str | None:
+    """Registry authority: only ACTIVE broker-role records may sign egress."""
+    record = AGENTS.get(broker_agent_id)
+    if record is None or record.status != AgentStatus.active or record.role != "broker":
+        return None
+    return record.public_key
 
 
 def _fake_verify(token: str) -> dict:
@@ -67,7 +77,9 @@ def bus(monkeypatch: pytest.MonkeyPatch) -> TestClient:
         "list_active_agents",
         lambda: [a for a in AGENTS.values() if a.status == AgentStatus.active],
     )
-    monkeypatch.setattr(bus_app.BROKER_IDENTITY, "public_key", lambda: PUB_BROKER)
+    monkeypatch.setattr(
+        bus_app.GATEWAY, "broker_public_key", _fake_broker_public_key
+    )
     return TestClient(bus_app.app)
 
 
@@ -91,11 +103,16 @@ def _send(client: TestClient, msg: MeshMessage, token: str = "tok-a"):
     )
 
 
-def _send_egress(client: TestClient, msg: MeshMessage, token: str | None = None):
+def _send_egress(
+    client: TestClient, msg: MeshMessage, token: str | None = None, broker: str = "broker-one"
+):
     return client.post(
         "/v1/send",
         json=msg.model_dump(),
-        headers={"X-Bus-Egress-Token": token or bus_app.EGRESS_TOKEN},
+        headers={
+            "X-Bus-Egress-Token": token or bus_app.EGRESS_TOKEN,
+            "X-Egress-Broker": broker,
+        },
     )
 
 
@@ -385,6 +402,51 @@ def test_broker_egress_rejects_wrong_token(bus: TestClient) -> None:
     msg = _signed(PRIV_A)
     resp = _send_egress(bus, msg, token="wrong-egress-token")
     assert resp.status_code == 401
+
+
+def test_broker_egress_requires_named_broker(bus: TestClient) -> None:
+    """The egress path must name its broker for registry-based verification."""
+    msg = _signed(PRIV_BROKER)
+    resp = bus.post(
+        "/v1/send", json=msg.model_dump(), headers={"X-Bus-Egress-Token": bus_app.EGRESS_TOKEN}
+    )
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "missing egress broker identity"
+
+
+def test_broker_egress_rejects_non_broker_identity(bus: TestClient) -> None:
+    """An agent (or retired broker) cannot be named as the egress broker."""
+    msg = _signed(PRIV_BROKER)
+    resp = _send_egress(bus, msg, broker="agent-a")
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "unknown or inactive egress broker"
+    resp = _send_egress(bus, msg, broker="broker-old")
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "unknown or inactive egress broker"
+
+
+def test_second_broker_org_egress_verifies_against_its_own_key(
+    bus: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One bus, many brokers: each broker's egress verifies against its own key."""
+    priv_two, pub_two = generate_keypair()
+    monkeypatch.setattr(
+        bus_app.GATEWAY,
+        "broker_public_key",
+        lambda broker_id: pub_two if broker_id == "broker-two" else None,
+    )
+    msg = MeshMessage(
+        from_agent="agent-b",
+        to_agent="agent-a",
+        topic="mesh.notice",
+        msg_type="mesh.notice",
+        payload={"hello": "from-org-b"},
+    )
+    sign_message(priv_two, msg)
+    resp = _send_egress(bus, msg, broker="broker-two")
+    assert resp.status_code == 202, resp.text
+    messages = _inbox(bus, "agent-a", "tok-a").json()["messages"]
+    assert messages[0]["payload"] == {"hello": "from-org-b"}
 
 
 def test_direct_send_rejected_when_egress_required(

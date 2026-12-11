@@ -16,7 +16,9 @@ Message flow through ``POST /v1/send``:
    as the originator.
 3. sender must be a known, active agent — 403 otherwise
 4. signature verified with the sender's registered public key (direct) or the
-   broker's cached identity key (egress) — 401 on failure
+   named egress broker's registered public key (egress, ``X-Egress-Broker`` —
+   the registry is the authority, one broker key per organisation) — 401 on
+   failure
 5. recipient checks: ``to_agent="*"`` only for ``mesh.*`` topics or
    ``task.completed``/``task.failed`` (403); specific recipients must exist and
    be active (404)
@@ -27,17 +29,13 @@ Message flow through ``POST /v1/send``:
    out to every active agent except the sender
 
 Run: ``python -m mesh_bus.app`` (env: PORT, MESH_REGISTRY_URL, KEY_TTL_SECONDS,
-ADMIN_TOKEN, BUS_EGRESS_TOKEN, BUS_REQUIRE_EGRESS, BROKER_IDENTITY_URL — see
-README.md).
+ADMIN_TOKEN, BUS_EGRESS_TOKEN, BUS_REQUIRE_EGRESS — see README.md).
 """
 
 from __future__ import annotations
 
-import threading
-import time
 from datetime import UTC, datetime
 
-import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from superbp_common.config import (
@@ -64,55 +62,19 @@ BROADCAST_MSG_TYPES = {"task.completed", "task.failed", "mesh.announcement"}
 MAX_MESSAGE_AGE_SECONDS = env_int("BUS_MAX_MESSAGE_AGE_SECONDS", 300)
 EGRESS_TOKEN = env_str("BUS_EGRESS_TOKEN", DEFAULT_BUS_EGRESS_TOKEN)
 REQUIRE_EGRESS = env_bool("BUS_REQUIRE_EGRESS", False)
-BROKER_IDENTITY_URL = env_str("BROKER_IDENTITY_URL", "http://127.0.0.1:8080")
-
-
-class BrokerIdentity:
-    """Cached broker public key for verifying broker-signed egress messages."""
-
-    def __init__(self, url: str, ttl: float = 60.0) -> None:
-        self.url = url.rstrip("/") + "/v1/identity"
-        self.ttl = ttl
-        self._public_key: str | None = None
-        self._expires = 0.0
-        self._lock = threading.Lock()
-
-    def public_key(self) -> str | None:
-        now = time.monotonic()
-        with self._lock:
-            if self._public_key and now < self._expires:
-                return self._public_key
-        try:
-            resp = httpx.get(self.url, timeout=5.0)
-            resp.raise_for_status()
-            key = str(resp.json().get("public_key") or "")
-        except (httpx.HTTPError, ValueError, TypeError):
-            return None
-        if not key:
-            return None
-        with self._lock:
-            self._public_key = key
-            self._expires = now + self.ttl
-        return key
-
-
-BROKER_IDENTITY = BrokerIdentity(BROKER_IDENTITY_URL)
 
 
 def configure(
     *,
     egress_token: str | None = None,
     require_egress: bool | None = None,
-    broker_identity_url: str | None = None,
 ) -> None:
     """Override module-level egress settings (used by embedded tests/deployments)."""
-    global EGRESS_TOKEN, REQUIRE_EGRESS, BROKER_IDENTITY
+    global EGRESS_TOKEN, REQUIRE_EGRESS
     if egress_token is not None:
         EGRESS_TOKEN = egress_token
     if require_egress is not None:
         REQUIRE_EGRESS = require_egress
-    if broker_identity_url is not None:
-        BROKER_IDENTITY = BrokerIdentity(broker_identity_url)
 
 
 def _parse_ts(raw: str) -> datetime | None:
@@ -175,12 +137,17 @@ def send(msg: MeshMessage, request: Request) -> dict[str, str]:
     if _is_egress(request):
         # Broker egress path: the broker authenticated the originating agent and
         # signed the envelope with its own key. from_agent stays the originator.
+        # The broker names itself (X-Egress-Broker) and the registry is the
+        # authority for its key — one broker per organisation, many brokers.
         sender = GATEWAY.get_agent(msg.from_agent)
         if sender is None or sender.status != "active":
             raise HTTPException(status_code=403, detail="unknown or retired sender")
-        broker_key = BROKER_IDENTITY.public_key()
+        broker_id = request.headers.get("x-egress-broker", "").strip()
+        if not broker_id:
+            raise HTTPException(status_code=401, detail="missing egress broker identity")
+        broker_key = GATEWAY.broker_public_key(broker_id)
         if not broker_key:
-            raise HTTPException(status_code=503, detail="broker identity unavailable")
+            raise HTTPException(status_code=401, detail="unknown or inactive egress broker")
         signing_key = broker_key
     else:
         if REQUIRE_EGRESS:

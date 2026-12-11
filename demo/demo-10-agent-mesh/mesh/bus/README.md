@@ -66,7 +66,7 @@ inbox appends (a broadcast to N agents counts once in `sent`, N in `delivered`).
 | `ADMIN_TOKEN` | `mesh-admin` | `X-Admin-Token` value for `/v1/keys/rotate` |
 | `BUS_EGRESS_TOKEN` | `bus-egress-demo-token` | `X-Bus-Egress-Token` value for broker publishes and group-key fetches |
 | `BUS_REQUIRE_EGRESS` | `0` | `1` rejects direct agent publishes |
-| `BROKER_IDENTITY_URL` | `http://127.0.0.1:8080` | broker base URL; the bus fetches `/v1/identity` to verify egress signatures (60 s cache) |
+| `X-Egress-Broker` (header) | — | the egressing broker's registry agent_id; the bus resolves its key from the registry (role `broker`, active, 60 s cache) — one bus serves one broker per organisation |
 | `BUS_MAX_MESSAGE_AGE_SECONDS` | `300` | signed-message freshness window |
 
 ## Running

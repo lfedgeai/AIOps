@@ -69,13 +69,21 @@ class MeshRegistryClient:
         return _raise_for(resp).json()
 
     def list_agents(
-        self, capability: str | None = None, status: str | None = "active"
+        self,
+        capability: str | None = None,
+        status: str | None = "active",
+        role: str | None = None,
+        org: str | None = None,
     ) -> list[AgentRecord]:
         params: dict[str, str] = {}
         if capability:
             params["capability"] = capability
         if status:
             params["status"] = status
+        if role:
+            params["role"] = role
+        if org:
+            params["org"] = org
         resp = httpx.get(f"{self.base_url}/v1/agents", params=params, timeout=self.timeout)
         return [AgentRecord.model_validate(a) for a in _raise_for(resp).json()["agents"]]
 
@@ -104,6 +112,87 @@ class MeshRegistryClient:
         return _raise_for(resp).json()
 
 
+class RelayRegistryClient:
+    """Registry access forwarded by the agent's organisation broker.
+
+    Sandboxed agents can only reach their org airlock and org broker, so every
+    registry call (onboarding, token verification, discovery, heartbeats) is
+    relayed by the broker, which authenticates the caller and rejects
+    foreign-org agents. The broker is therefore inside the agent's trust
+    boundary for registry traffic — it already verifies the agent's bearer
+    token on every call. Surface mirrors ``MeshRegistryClient``.
+    """
+
+    def __init__(self, broker_base_url: str, timeout: float = DEFAULT_TIMEOUT):
+        self.base_url = broker_base_url.rstrip("/")
+        self.timeout = timeout
+        # set once the runtime has onboarded; authenticated relays require it
+        self.token: str | None = None
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.token}"} if self.token else {}
+
+    def set_token(self, token: str | None) -> None:
+        self.token = token
+
+    def onboard(self, req: OnboardRequest) -> OnboardResponse:
+        resp = httpx.post(
+            f"{self.base_url}/v1/relay/onboard", json=req.model_dump(), timeout=self.timeout
+        )
+        return OnboardResponse.model_validate(_raise_for(resp).json())
+
+    def verify_token(self, token: str) -> dict:
+        resp = httpx.post(
+            f"{self.base_url}/v1/relay/tokens/verify",
+            json={"token": token},
+            timeout=self.timeout,
+        )
+        return _raise_for(resp).json()
+
+    def heartbeat(self, agent_id: str, token: str, status_hint: str | None = None) -> dict:
+        resp = httpx.post(
+            f"{self.base_url}/v1/relay/heartbeat",
+            json={"status_hint": status_hint, "agent_id": agent_id},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=self.timeout,
+        )
+        return _raise_for(resp).json()
+
+    def list_agents(
+        self,
+        capability: str | None = None,
+        status: str | None = "active",
+        role: str | None = None,
+        org: str | None = None,
+    ) -> list[AgentRecord]:
+        params: dict[str, str] = {}
+        if capability:
+            params["capability"] = capability
+        if status:
+            params["status"] = status
+        if role:
+            params["role"] = role
+        if org:
+            params["org"] = org
+        resp = httpx.get(
+            f"{self.base_url}/v1/relay/agents",
+            params=params,
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        return [AgentRecord.model_validate(a) for a in _raise_for(resp).json()["agents"]]
+
+    def get_agent(self, agent_id: str) -> AgentRecord | None:
+        resp = httpx.get(
+            f"{self.base_url}/v1/relay/agents/{agent_id}",
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        if resp.status_code == 404:
+            return None
+        return AgentRecord.model_validate(_raise_for(resp).json())
+
+
 # ---------------------------------------------------------------- bus
 
 
@@ -129,6 +218,7 @@ class BusClient:
         registry: MeshRegistryClient | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         egress_url: str | None = None,
+        relay_url: str | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.agent_id = agent_id
@@ -137,6 +227,9 @@ class BusClient:
         self.registry = registry
         self.timeout = timeout
         self.egress_url = egress_url.rstrip("/") if egress_url else None
+        # When relay_url is set (sandboxed agents), inbox polling and group-key
+        # fetches are forwarded by the org broker instead of dialling the bus.
+        self.relay_url = relay_url.rstrip("/") if relay_url else None
         self._group_keys: dict[int, str] = {}
         self._epoch_cache: int | None = None
 
@@ -266,18 +359,33 @@ class BusClient:
 
     def poll_inbox(self, peek: bool = False) -> list[MeshMessage]:
         params = {"peek": "1"} if peek else {}
-        resp = httpx.get(
-            f"{self.base_url}/v1/inbox/{self.agent_id}",
-            params=params,
-            headers=self._headers(),
-            timeout=self.timeout,
-        )
+        if self.relay_url:
+            resp = httpx.get(
+                f"{self.relay_url}/v1/relay/inbox",
+                params=params,
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+        else:
+            resp = httpx.get(
+                f"{self.base_url}/v1/inbox/{self.agent_id}",
+                params=params,
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
         return [MeshMessage.model_validate(m) for m in _raise_for(resp).json()["messages"]]
 
     def current_group_key(self) -> dict:
-        resp = httpx.get(
-            f"{self.base_url}/v1/keys/current", headers=self._headers(), timeout=self.timeout
-        )
+        if self.relay_url:
+            resp = httpx.get(
+                f"{self.relay_url}/v1/relay/bus/keys/current",
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+        else:
+            resp = httpx.get(
+                f"{self.base_url}/v1/keys/current", headers=self._headers(), timeout=self.timeout
+            )
         info = _raise_for(resp).json()
         # every fetch teaches us the current key — keep the per-epoch cache warm
         self._group_keys[int(info["epoch"])] = info["key_b64"]
@@ -331,17 +439,29 @@ class BusClient:
 
 
 class StateClient:
-    def __init__(self, base_url: str, token: str | None = None, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        relay_url: str | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        # When relay_url is set (sandboxed agents), save/load are forwarded by
+        # the org broker instead of dialling mesh-state directly.
+        self.relay_url = relay_url.rstrip("/") if relay_url else None
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"} if self.token else {}
 
     def save(self, key: str, kind: str, data: dict, co_owners: list[str] | None = None) -> StateDoc:
+        target = f"{self.relay_url}/v1/relay/state/{key}/save" if self.relay_url else (
+            f"{self.base_url}/v1/state/{key}/save"
+        )
         resp = httpx.post(
-            f"{self.base_url}/v1/state/{key}/save",
+            target,
             json={"kind": kind, "data": data, "co_owners": co_owners or []},
             headers=self._headers(),
             timeout=self.timeout,
@@ -349,9 +469,10 @@ class StateClient:
         return StateDoc.model_validate(_raise_for(resp).json())
 
     def load(self, key: str) -> StateDoc | None:
-        resp = httpx.get(
-            f"{self.base_url}/v1/state/{key}/load", headers=self._headers(), timeout=self.timeout
+        target = f"{self.relay_url}/v1/relay/state/{key}/load" if self.relay_url else (
+            f"{self.base_url}/v1/state/{key}/load"
         )
+        resp = httpx.get(target, headers=self._headers(), timeout=self.timeout)
         if resp.status_code == 404:
             return None
         return StateDoc.model_validate(_raise_for(resp).json())
@@ -491,6 +612,23 @@ class BrokerClient:
             timeout=self.timeout,
         )
         return _raise_for(resp).json()
+
+    def issue_grants(
+        self, task_id: str, orgs: list[str], tools: list[str]
+    ) -> list[dict]:
+        """Ask the org broker to authorise helper orgs for a task session.
+
+        The owner broker signs one ``SessionGrant`` per helper organisation and
+        delivers it through the airlock control relay. Returns per-org delivery
+        results: ``{org, grant_id, delivered, detail?}``.
+        """
+        resp = httpx.post(
+            f"{self.base_url}/v1/tasks/{task_id}/grants",
+            json={"orgs": orgs, "tools": tools},
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        return _raise_for(resp).json()["grants"]
 
     def call(
         self,

@@ -245,6 +245,72 @@ class TaskSessionResponse(BaseModel):
     expires_at: str
 
 
+class SessionGrantRequest(BaseModel):
+    """Owner-agent request to its broker: authorise helper orgs for a session."""
+
+    orgs: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+
+
+class SessionGrant(BaseModel):
+    """Cross-organisation read authorisation issued by the task owner's broker.
+
+    Signed (Ed25519) by the owner broker's key and delivered to the helper
+    organisation's broker through the airlock control relay. A helper broker
+    accepts a tool call under a grant only from agents of the audience org and
+    only for tools on the allowlist. Grants never authorise writes.
+    """
+
+    grant_id: str
+    session_id: str
+    task_id: str
+    owner_org: str
+    owner_broker_id: str
+    audience_org: str
+    audience_broker_id: str
+    allowed_tools: list[str] = Field(default_factory=list)
+    issued_at: str = Field(default_factory=utcnow)
+    expires_at: str = ""
+    signature: str = ""
+
+
+class ReadReceipt(BaseModel):
+    """Signed proof of a helper broker's read, addressed to the owner broker.
+
+    Signed (Ed25519) by the helper broker's key and delivered to the owner
+    organisation's broker through the airlock control relay. The owner broker
+    taints the task session when ``data_org`` differs from its own org.
+    """
+
+    receipt_id: str
+    grant_id: str
+    session_id: str
+    task_id: str
+    owner_org: str
+    owner_broker_id: str
+    caller_org: str
+    caller_broker_id: str
+    data_org: str
+    tool: str
+    result_hash: str
+    issued_at: str = Field(default_factory=utcnow)
+    signature: str = ""
+
+
+class ControlRelayRequest(BaseModel):
+    """Local broker -> own airlock: relay a control message to a peer org.
+
+    The airlock signs the relay hop with its key; the receiving organisation's
+    airlock authenticates the relay, applies the service-profile gates, and
+    forwards to its local broker with its own signature. Brokers never dial
+    brokers or foreign airlocks.
+    """
+
+    destination_org: str
+    kind: str  # "grant" | "receipt"
+    message: dict = Field(default_factory=dict)
+
+
 class ToolResult(BaseModel):
     status: ToolCallStatus
     tool: str

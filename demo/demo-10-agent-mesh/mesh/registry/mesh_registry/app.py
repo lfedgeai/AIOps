@@ -132,10 +132,18 @@ def heartbeat(agent_id: str, req: HeartbeatRequest, request: Request) -> dict:
 
 @app.get("/v1/agents")
 def list_agents(
-    status: str = "active", capability: str | None = None, zone: str | None = None
+    status: str = "active",
+    capability: str | None = None,
+    zone: str | None = None,
+    role: str | None = None,
+    org: str | None = None,
 ) -> dict:
     """List agents filtered by status (default active; 'all' disables the filter),
-    capability (record.capabilities contains the value), and zone."""
+    capability (record.capabilities contains the value), zone, role, and org.
+
+    ``role`` and ``org`` support the federated topology: brokers resolve the
+    broker of a partner organisation (role=broker&org=...) and agents resolve
+    their own organisation's airlock (role=airlock&org=...)."""
     with STORE.lock:
         agents = list(STORE.agents.values())
     effective_status = status or "active"
@@ -145,6 +153,10 @@ def list_agents(
         agents = [a for a in agents if capability in a.capabilities]
     if zone:
         agents = [a for a in agents if a.zone == zone]
+    if role:
+        agents = [a for a in agents if a.role == role]
+    if org:
+        agents = [a for a in agents if a.org == org]
     return {"agents": [a.model_dump() for a in agents]}
 
 

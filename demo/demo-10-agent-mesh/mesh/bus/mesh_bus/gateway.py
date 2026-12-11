@@ -26,14 +26,22 @@ class RegistryGateway:
     ``verify_token`` caches results (positive and negative) for 30 s per
     docs/CONTRACTS.md; agent lookups are uncached so retirements take effect on
     the next message. Registry errors fail closed (tokens are treated invalid).
+    ``broker_public_key`` caches per-broker keys for 60 s: the federated
+    topology has one broker per organisation, and each egress message names
+    its broker (X-Egress-Broker) for signature verification.
     """
 
     def __init__(
-        self, verify_cache_ttl: float = VERIFY_CACHE_TTL_SECONDS, timeout: float = 5.0
+        self,
+        verify_cache_ttl: float = VERIFY_CACHE_TTL_SECONDS,
+        broker_key_cache_ttl: float = 60.0,
+        timeout: float = 5.0,
     ) -> None:
         self.verify_cache_ttl = verify_cache_ttl
+        self.broker_key_cache_ttl = broker_key_cache_ttl
         self.timeout = timeout
         self._verify_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._broker_key_cache: dict[str, tuple[float, str | None]] = {}
         self._cache_lock = threading.Lock()
 
     def _base_url(self) -> str:
@@ -77,6 +85,27 @@ class RegistryGateway:
             return AgentRecord.model_validate(resp.json())
         except ValueError:
             return None
+
+    def broker_public_key(self, broker_agent_id: str) -> str | None:
+        """Fetch an active broker's public key (60 s cache).
+
+        Returns None unless the record exists, is active, and has role
+        ``broker`` — the registry is the authority for which service
+        identities may sign egress envelopes.
+        """
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._broker_key_cache.get(broker_agent_id)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        key: str | None = None
+        record = self.get_agent(broker_agent_id)
+        if record is not None and record.status == "active" and record.role == "broker":
+            key = record.public_key
+        expires = time.monotonic() + self.broker_key_cache_ttl
+        with self._cache_lock:
+            self._broker_key_cache[broker_agent_id] = (expires, key)
+        return key
 
     def list_active_agents(self) -> list[AgentRecord]:
         """List all active agents (used for broadcast fan-out)."""
