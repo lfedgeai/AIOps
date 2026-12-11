@@ -104,23 +104,30 @@ rationale for the trust-plane decisions is in
   Control plane: registry (:8100), bus (:8101), state (:8102), HITL (:8103)
 ```
 
-The fan-out above shows delivery. The buyer publishes to the broker, the broker
+The fan-out above shows delivery. The buyer publishes to its broker, the broker
 redacts and signs, the bus relays, and each agent receives in its inbox. Agents
 do not publish to the bus directly.
 
-This diagram is the **reference implementation**: one central broker and one mock
-core-systems service for all six agents. The blueprint target is one airlock and
-one broker per organisation, with each broker holding only its own core-system
-credentials and helper brokers sending signed read receipts to the buyer broker
-through the buyer airlock. Broker-to-broker control calls do not bypass the
-receiving airlock. The federated target is drawn in
-[`docs/DIAGRAMS.md`](docs/DIAGRAMS.md) section 1.
+The deployment is **federated** (the blueprint target, implemented): one
+airlock, broker, MCP tools server, and org-scoped core-systems instance **per
+organisation** — six of each — plus the shared registry/bus/state/HITL/bridge/
+LLM gateway. Each broker holds only its own org's credentials and decides only
+its own toolset. Cross-org control (signed session grants out, signed read
+receipts in) transits the airlocks: `broker → own airlock → peer airlock →
+peer broker`. **A broker never dials another broker or a foreign airlock** —
+there is no code path for it, the control surface rejects anything but the
+own airlock's signed forward, and in podman mode brokers share no network with
+any other broker (proven by `demo/verify_topology.sh`). Each agent runs in a
+**sandbox** whose only reachable peers are its own airlock and broker
+(`platform/sandbox/agents.json`; podman networks, k8s NetworkPolicies, or
+OpenShell values for real clusters). Full topology:
+[`docs/DIAGRAMS.md`](docs/DIAGRAMS.md).
 
 ## The independent agents
 
 | Agent | Role | Organisation | Capabilities | Owns |
 |---|---|---|---|---|
-| `buyer-agent` | **Buyer / task owner** — receives the sourcing task, discovers peers, requests quotes, selects the order, proposes the contract | `buyer-org` | `procurement`, `task-orchestration` | task state, order decision |
+| `buyer-agent` | **Buyer / task owner** — receives the sourcing request, discovers peers, requests quotes, selects the order, proposes the contract | `buyer-org` | `procurement`, `task-orchestration` | task state, order decision |
 | `vendor-apac` | **Vendor** — answers RFQs with inventory, price, lead time, disruption notes | `vendor-apac-org` | `vendor-rfq`, `vendor-inventory` | APAC inventory + quote |
 | `vendor-eu` | **Vendor** — reliable, duty-free alternative | `vendor-eu-org` | `vendor-rfq`, `vendor-inventory` | EU inventory + quote |
 | `vendor-us` | **Vendor** — fast, but carries a 15% import duty | `vendor-us-org` | `vendor-rfq`, `vendor-inventory` | US inventory + quote |
@@ -135,26 +142,30 @@ boundary.
 
 ## Component map
 
+Shared plane:
+
 | Component | Port | Directory | Plane |
 |---|---|---|---|
 | mesh-registry | 8100 | `mesh/registry` | Control |
 | mesh-bus (secure A2A) | 8101 | `mesh/bus` | Control |
 | mesh-state | 8102 | `mesh/state` | Control |
-| mesh-hitl | 8103 | `mesh/hitl` | Control |
-| broker (PTC/GAL PDP) | 8080 | `trust/broker` | Trust |
-| airlock (PTC, 9 gates) | 8082 | `trust/airlock` | Trust |
+| hitl-buyer (buyer org only) | 8103 | `mesh/hitl` | Control |
 | approval-bridge | 8084 | `trust/approval-bridge` | Trust |
-| buyer-agent | 8090 | `agents/logistics-agents` | Agent |
-| vendor-apac | 8091 | `agents/logistics-agents` | Agent |
-| carrier-sea | 8092 | `agents/logistics-agents` | Agent |
-| vendor-eu | 8093 | `agents/logistics-agents` | Agent |
-| vendor-us | 8097 | `agents/logistics-agents` | Agent |
-| carrier-alt | 8094 | `agents/logistics-agents` | Agent |
-| mcp-tools (MCP server) | 8095 | `agents/mcp-tools` | Tools |
-| logistics-participants-core-systems (mock systems) | 8096 | `agents/logistics-participants-core-systems` | Tools |
 | stub-llm (offline LLM) | 8099 | `platform/gateway/stub-llm` | Gateway |
 | litellm gateway | 4000 | `platform/gateway/litellm` | Gateway |
 | otel-collector | 4317/4318 | `platform/observability` | Ops |
+
+Per organisation (×6: buyer, vendor-eu, vendor-apac, vendor-us, carrier-alt,
+carrier-sea; same images, `BROKER_ORG`/`AIRLOCK_ORG`/`EDGE_ORG`/`MCP_TOOLSET`
+env; full port table in [`docs/CONTRACTS.md`](docs/CONTRACTS.md)):
+
+| Component | buyer-org ports | Directory | Plane |
+|---|---|---|---|
+| airlock (PTC, 9 gates + control relay) | 8082 | `trust/airlock` | Trust |
+| broker (PTC/GAL PDP) | 8080 | `trust/broker` | Trust |
+| mcp-tools (org MCP server) | 8110 | `agents/mcp-tools` | Tools |
+| logistics-participants-core-systems (org-scoped) | 8111 | `agents/logistics-participants-core-systems` | Tools |
+| agent | 8090 | `agents/logistics-agents` | Agent |
 
 ## Quickstart
 

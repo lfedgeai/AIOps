@@ -52,21 +52,26 @@
 </head>
 <body>
 <header>
-  <h1>Agent Mesh — federated target flow</h1>
+  <h1>Agent Mesh — federated flow (implemented)</h1>
   <p>One airlock + broker + MCP + core system per organisation. The buyer broker owns the
      session and the write; each vendor/carrier broker reads only its own systems.
-     Broker-to-broker control enters through the receiving airlock.</p>
+     Agents are sandboxed to their airlock + broker; cross-org control relays
+     airlock-to-airlock — a broker never dials another broker or a foreign airlock.</p>
 </header>
-<div id="notice">This animation shows the blueprint target, not the running demo. The
-  reference implementation in this repo collapses the six broker/airlock pairs into one
-  central pair for all six agents. See docs/DIAGRAMS.md section 1 for the full target and
-  section 2 for the reference implementation.</div>
+<div id="notice">This animation shows the flow the code in this repo runs (see
+  docs/DIAGRAMS.md section 2). Two things to note: agents are <b>sandboxed</b> — they reach
+  only their own airlock and broker, so registry discovery, onboarding, inbox polling, and
+  state go through the org broker's relays; and cross-org control (session grants out, read
+  receipts back) relays <b>airlock-to-airlock</b>, a tightening over the section 1 blueprint
+  drawing (which shows brokers dialing peer airlocks directly). Business messages travel on
+  the shared bus; only the control plane transits the airlocks.</div>
 
 <div id="bar">
   <button id="play">▶ Play</button>
   <button id="pause" disabled>⏸ Pause</button>
+  <button id="back" disabled title="Replay from the previous step">⏮ Back</button>
   <button id="restart">↺ Restart</button>
-  <div id="step-label">Press Play to start the flow. Pause freezes packets mid-flight.</div>
+  <div id="step-label">Press Play to start the flow. Pause freezes packets mid-flight; Back steps back to the previous beat.</div>
 </div>
 
 <div id="stage-wrap">
@@ -89,21 +94,22 @@ const svg = document.getElementById("stage");
 const label = document.getElementById("step-label");
 const playBtn = document.getElementById("play");
 const pauseBtn = document.getElementById("pause");
+const backBtn = document.getElementById("back");
 
 // ---- node table: x,y = CENTER; w,h = box size -------------------------
 const NODES = {
   priya:    { x: 80,   y: 90,  w: 110, h: 56, cls: "human", t: ["Priya", "buyer org"] },
   bair:     { x: 230,  y: 90,  w: 130, h: 56, cls: "trust", t: ["buyer airlock", "9 gates, signs PTC"] },
-  bag:      { x: 390,  y: 90,  w: 120, h: 64, cls: "agent", t: ["buyer-agent", "buyer-org", "task owner"] },
+  bag:      { x: 390,  y: 90,  w: 120, h: 64, cls: "agent", t: ["buyer-agent", "sandboxed", "task owner"] },
   bbr:      { x: 560,  y: 90,  w: 130, h: 64, cls: "trust", t: ["buyer broker", "session authority", "taint + GAL + egress"] },
   bmcp:     { x: 730,  y: 90,  w: 110, h: 56, cls: "tools", t: ["buyer MCP", "tools"] },
   bcore:    { x: 880,  y: 90,  w: 130, h: 64, cls: "tools", t: ["buyer procurement", "system of record"] },
   registry: { x: 230,  y: 270, w: 120, h: 56, cls: "mesh",  t: ["registry", "identity + org"] },
   bus:      { x: 410,  y: 270, w: 120, h: 64, cls: "mesh",  t: ["bus", "signed + sealed", "shared relay"] },
   bridge:   { x: 730,  y: 270, w: 130, h: 56, cls: "trust", t: ["approval-bridge", "scoped intent"] },
-  hitl:     { x: 930,  y: 270, w: 130, h: 56, cls: "mesh",  t: ["HITL board", "human decides"] },
-  vair:     { x: 230,  y: 470, w: 120, h: 56, cls: "trust", t: ["vendor-eu airlock", "9 gates, PTC"] },
-  vag:      { x: 390,  y: 470, w: 120, h: 64, cls: "agent", t: ["vendor-eu agent", "vendor-eu-org"] },
+  hitl:     { x: 930,  y: 270, w: 130, h: 56, cls: "trust", t: ["hitl-buyer", "buyer org board", "human decides"] },
+  vair:     { x: 230,  y: 470, w: 120, h: 56, cls: "trust", t: ["vendor-eu airlock", "control relay + gates"] },
+  vag:      { x: 390,  y: 470, w: 120, h: 64, cls: "agent", t: ["vendor-eu agent", "sandboxed", "vendor-eu-org"] },
   vbr:      { x: 560,  y: 470, w: 130, h: 64, cls: "trust", t: ["vendor-eu broker", "own inventory creds", "own audit"] },
   vmcp:     { x: 730,  y: 470, w: 110, h: 56, cls: "tools", t: ["vendor-eu MCP", "tools"] },
   vcore:    { x: 880,  y: 470, w: 130, h: 64, cls: "tools", t: ["vendor-eu inventory", "system of record"] },
@@ -112,17 +118,21 @@ const NODES = {
 };
 
 // connectors: straight center-to-center lines plus the routed approval path.
+// NOTE: agents have no line to the registry or the bus — they are sandboxed
+// to their airlock + broker; the broker relays registry and inbox traffic.
 const LINKS = [
   ["priya", "bair"], ["bair", "bag"], ["bag", "bbr"], ["bbr", "bmcp"], ["bmcp", "bcore"],
-  ["bus", "bair"], ["bag", "registry"], ["bbr", "bus"], ["bbr", "bridge"], ["bridge", "hitl"],
-  ["vbr", "bus"], ["bus", "vair"], ["vair", "vag"], ["vag", "vbr"],
-  ["vbr", "vmcp"], ["vmcp", "vcore"], ["vag", "registry"],
+  ["bbr", "registry"], ["bbr", "bus"], ["bbr", "bridge"], ["bridge", "hitl"],
+  ["vbr", "bus"], ["vair", "vag"], ["vag", "vbr"],
+  ["vbr", "vmcp"], ["vmcp", "vcore"], ["vbr", "registry"], ["vbr", "vair"],
 ];
 const Routed = {
   "priya->hitl": "M 80 62 L 80 30 L 1200 30 L 1200 270 L 995 270",
-  // broker-to-broker control enters through the receiving airlock
-  "vbr->bair": "M 560 438 L 560 410 L 150 410 L 150 90 L 230 90",
+  // cross-org control relays airlock-to-airlock (never broker-to-broker)
   "bair->bbr": "M 295 90 L 295 150 L 560 150 L 560 122",
+  "bbr->bair": "M 560 122 L 560 150 L 295 150 L 295 90",
+  "vair->bair": "M 230 470 L 230 412 L 148 412 L 148 90 L 230 90",
+  "bair->vair": "M 230 90 L 148 90 L 148 412 L 230 412 L 230 470",
 };
 
 // ---- render ------------------------------------------------------------
@@ -184,15 +194,17 @@ render();
 
 // ---- pause machinery ---------------------------------------------------
 let paused = false;
+let SPEED = 1;      // playback speed factor; >1 during ⏮ Back's fast replay
+let rewinding = false;  // true while ⏮ Back fast-replays earlier beats
 function setPaused(p) {
   paused = p;
   pauseBtn.textContent = p ? "▶ Resume" : "⏸ Pause";
   pauseBtn.setAttribute("aria-label", p ? "Resume" : "Pause");
 }
-// pause-aware sleep: only counts unpaused time
+// pause-aware sleep: only counts unpaused time (scaled by SPEED)
 function psleep(ms) {
   return new Promise((res) => {
-    let left = ms;
+    let left = ms / SPEED;
     const tick = () => {
       if (runToken !== myToken) return res(); // run cancelled
       if (left <= 0) return res();
@@ -213,7 +225,8 @@ function flash(id) {
   n.classList.add("pulse");
   setTimeout(() => n.classList.remove("pulse"), 1700);
 }
-function say(t) { label.textContent = t; }
+// label updates are suppressed while rewinding, so the rewind notice stays up
+function say(t) { if (rewinding) return; label.textContent = t; }
 
 // geometry of a connector (line or path) by its endpoints, or a routed id
 function connectorEl(a, b) {
@@ -252,7 +265,7 @@ function packet(a, b, color, ms = 1100) {
       if (runToken !== myToken) { dot.remove(); return res(); }
       const dt = t - last; last = t;
       if (!paused) elapsed += dt;
-      const k = Math.min(1, elapsed / ms);
+      const k = Math.min(1, (elapsed * SPEED) / ms);
       const e = k < .5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2; // ease in-out
       const pt = el.getPointAtLength(e * len);
       dot.setAttribute("cx", pt.x); dot.setAttribute("cy", pt.y);
@@ -268,104 +281,160 @@ async function fanout(from, tos, color, ms = 1100) {
 const C = { mesh: "#2563eb", trust: "#7c3aed", agent: "#0f766e",
             human: "#b45309", edge: "#52525b", ok: "#16a34a" };
 
-// ---- the flow ----------------------------------------------------------
-async function run() {
+// ---- the flow, as steppable beats --------------------------------------
+// Each entry is one numbered step of the walkthrough. ⏮ Back fast-replays
+// the beats before the target step (packets streak at 15x, labels stay on
+// the rewind notice) and then plays forward from it at normal speed.
+const FLOW = [
+  async (alive) => {  // 1 — submit + the 9 gates
+    say("1/11  Priya POSTs the sourcing request to the buyer's own airlock. Each organisation has its own ingress airlock.");
+    glow("priya"); flash("priya");
+    await packet("priya", "bair", C.human); if (!alive()) return;
+    glow("bair"); flash("bair");
+    say("1/11  The buyer airlock runs its 9 gates: auth, identity, schema, freshness, trust map, dedup, injection screen, stamp, emit");
+    await psleep(1500); if (!alive()) return;
+  },
+  async (alive) => {  // 2 — signed forward to the buyer
+    say("2/11  Gate 9 passed. The airlock forwards the signed body to the buyer agent.");
+    await packet("bair", "bag", C.trust); if (!alive()) return;
+    glow("bag"); flash("bag");
+  },
+  async (alive) => {  // 3 — task session + discovery via the broker relay
+    say("3/11  The buyer agent opens a task session at its OWN broker.");
+    await packet("bag", "bbr", C.trust); if (!alive()) return;
+    flash("bbr");
+    say("3/11  The buyer broker is the session authority for this task.");
+    await psleep(700); if (!alive()) return;
+    say("3/11  Discovery: the sandboxed agent asks its broker's registry relay for vendors and carriers.");
+    await packet("bag", "bbr", C.trust, 700); if (!alive()) return;
+    await packet("bbr", "registry", C.mesh); if (!alive()) return;
+    flash("registry");
+    await psleep(500); if (!alive()) return;
+  },
+  async (alive) => {  // 4 — session grants through the airlock relay
+    say("4/11  Session grants: the buyer broker signs one grant per helper org and hands it to its OWN airlock.");
+    await packet("bbr", "bair", C.trust, 800); if (!alive()) return;
+    flash("bair");
+    await packet("bair", "vair", C.trust, 900); if (!alive()) return;
+    flash("vair");
+    await packet("vair", "vbr", C.trust, 800); if (!alive()) return;
+    flash("vbr");
+    say("4/11  broker -> own airlock -> peer airlock -> peer broker. A broker never dials another broker or a foreign airlock.");
+    await psleep(1400); if (!alive()) return;
+  },
+  async (alive) => {  // 5 — RFQs on the bus, inbox pull via the broker relay
+    say("5/11  RFQs: the buyer broker signs and seals, and publishes to the shared bus.");
+    await packet("bag", "bbr", C.trust, 600); if (!alive()) return;
+    await packet("bbr", "bus", C.mesh); if (!alive()) return;
+    flash("bus");
+    await packet("bus", "vbr", C.mesh, 900); if (!alive()) return;
+    await packet("vbr", "vag", C.agent, 700); if (!alive()) return;
+    flash("vag");
+    say("5/11  The vendor agent pulls its inbox through its broker's relay (sandboxed: airlock + broker only).");
+    await psleep(1100); if (!alive()) return;
+  },
+  async (alive) => {  // 6 — the helper's own-org read
+    say("6/11  The vendor agent calls its OWN broker. That broker verifies the grant and reads only the vendor's inventory system.");
+    await packet("vag", "vbr", C.trust); if (!alive()) return;
+    flash("vbr");
+    await packet("vbr", "vmcp", C.trust); if (!alive()) return;
+    flash("vmcp");
+    await packet("vmcp", "vcore", C.edge); if (!alive()) return;
+    flash("vcore");
+    say("6/11  The vendor broker never sees the buyer's procurement system.");
+    await psleep(900); if (!alive()) return;
+  },
+  async (alive) => {  // 7 — the read receipt + taint
+    say("7/11  The read receipt: vendor broker -> own airlock -> buyer airlock -> buyer broker.");
+    await packet("vbr", "vair", C.trust, 700); if (!alive()) return;
+    await packet("vair", "bair", C.trust, 900); if (!alive()) return;
+    flash("bair");
+    await packet("bair", "bbr", C.trust, 600); if (!alive()) return;
+    flash("bbr");
+    document.getElementById("taint-chip").classList.add("on");
+    say("7/11  The buyer broker verifies the receipt's signature and marks the session TAINTED: data crossed an org boundary.");
+    await psleep(1400); if (!alive()) return;
+  },
+  async (alive) => {  // 8 — the quote returns
+    say("8/11  The vendor broker publishes the quote on the bus; the buyer pulls it through its own broker's relay.");
+    await packet("vag", "vbr", C.agent, 600); if (!alive()) return;
+    await packet("vbr", "bus", C.mesh, 700); if (!alive()) return;
+    await packet("bus", "bbr", C.mesh, 900); if (!alive()) return;
+    await packet("bbr", "bag", C.agent, 700); if (!alive()) return;
+    flash("bag");
+    say("8/11  The quote cannot clear the taint. Only the buyer broker's admin reset can.");
+    await psleep(1200); if (!alive()) return;
+  },
+  async (alive) => {  // 9 — the write is held for a human
+    say("9/11  The buyer proposes place_order to its broker. The tainted external write requires human approval.");
+    await packet("bag", "bbr", C.trust); if (!alive()) return;
+    await packet("bbr", "bridge", C.trust); if (!alive()) return;
+    flash("bridge");
+    await packet("bridge", "hitl", C.mesh); if (!alive()) return;
+    glow("hitl"); flash("hitl");
+    say("9/11  The intent is scoped to the buyer broker, the exact arguments, and the session.");
+    await psleep(1200); if (!alive()) return;
+  },
+  async (alive) => {  // 10 — the human decides
+    say("10/11  Priya approves the exact arguments on the HITL board.");
+    await packet("priya", "hitl", C.human, 1800); if (!alive()) return;
+    say("10/11  The approval returns to the buyer broker. Maker ≠ checker.");
+    await packet("hitl", "bridge", C.ok, 700); if (!alive()) return;
+    await packet("bridge", "bbr", C.ok, 700); if (!alive()) return;
+    await psleep(600); if (!alive()) return;
+  },
+  async (alive) => {  // 11 — execute + broadcast
+    say("11/11  Only the buyer broker executes place_order, against the buyer's procurement system.");
+    await packet("bbr", "bmcp", C.ok, 800); if (!alive()) return;
+    await packet("bmcp", "bcore", C.ok, 800); if (!alive()) return;
+    flash("bcore");
+    say("11/11  ORD-0001 placed: VENDOR-EU + CARRIER-ALT, 472,100 USD, 21-day ETA.");
+    await psleep(700); if (!alive()) return;
+    say("11/11  The buyer broker publishes task.completed; each agent pulls it via its broker relay.");
+    await packet("bbr", "bus", C.mesh, 700); if (!alive()) return;
+    await packet("bus", "vbr", C.mesh, 800); if (!alive()) return;
+    await packet("vbr", "vag", C.agent, 700); if (!alive()) return;
+    say("11/11  Verified, broadcast delivered, task completed.");
+    await psleep(1200); if (!alive()) return;
+  },
+];
+
+// ---- playback engine ---------------------------------------------------
+let currentStep = 0;   // beat currently playing (or last played)
+let started = false;   // at least one run has started
+
+function clearVisuals() {
+  svg.querySelectorAll(".packet").forEach((d) => d.remove());
+  document.getElementById("taint-chip").classList.remove("on");
+  Object.values(nodeEls).forEach((n) => n.classList.remove("hot", "pulse"));
+}
+function syncBack() {
+  backBtn.disabled = !started || rewinding || currentStep <= 0;
+}
+
+// play(from): fast-replay beats [0, from), then play [from, end) normally.
+// play(0) is a fresh run; ⏮ Back calls play(currentStep - 1).
+async function play(from) {
   const myToken = runToken;
   const alive = () => runToken === myToken;
-  document.getElementById("taint-chip").classList.remove("on");
-
-  say("1/10  Priya POSTs to the buyer's own airlock. Each organisation has its own ingress airlock.");
-  glow("priya"); flash("priya");
-  await packet("priya", "bair", C.human); if (!alive()) return;
-  glow("bair"); flash("bair");
-  say("1/10  The buyer airlock runs its 9 gates: auth, identity, schema, freshness, trust map, dedup, injection screen, stamp, emit");
-  await psleep(1500); if (!alive()) return;
-
-  say("2/10  Gate 9 passed. The airlock forwards the signed body to the buyer agent.");
-  await packet("bair", "bag", C.trust); if (!alive()) return;
-  glow("bag"); flash("bag");
-
-  say("3/10  The buyer agent opens a task session at its OWN broker.");
-  await packet("bag", "bbr", C.trust); if (!alive()) return;
-  flash("bbr");
-  say("3/10  The buyer broker is the session authority for this task.");
-  await psleep(700); if (!alive()) return;
-  say("3/10  The buyer agent discovers vendors and carriers by capability on the registry.");
-  await packet("bag", "registry", C.mesh); if (!alive()) return;
-  flash("registry");
-  await psleep(500); if (!alive()) return;
-
-  say("4/10  The buyer broker applies egress policy, signs and seals, and the bus delivers to the vendor airlock.");
-  await packet("bag", "bbr", C.trust); if (!alive()) return;
-  flash("bbr");
-  await packet("bbr", "bus", C.mesh); if (!alive()) return;
-  flash("bus");
-  await packet("bus", "vair", C.mesh); if (!alive()) return;
-  flash("vair");
-  await packet("vair", "vag", C.agent); if (!alive()) return;
-  flash("vag");
-  say("4/10  vendor-eu is shown. The same path reaches every vendor and carrier org.");
-  await psleep(900); if (!alive()) return;
-
-  say("5/10  The vendor agent calls its OWN broker. That broker reads only the vendor's inventory system.");
-  await packet("vag", "vbr", C.trust); if (!alive()) return;
-  flash("vbr");
-  await packet("vbr", "vmcp", C.trust); if (!alive()) return;
-  flash("vmcp");
-  await packet("vmcp", "vcore", C.edge); if (!alive()) return;
-  flash("vcore");
-  say("5/10  The vendor broker never sees the buyer's procurement system.");
-  await psleep(900); if (!alive()) return;
-
-  say("6/10  The vendor broker sends the signed receipt to the buyer airlock, not directly to the buyer broker.");
-  await packet("vbr", "bair", C.trust, 900); if (!alive()) return;
-  flash("bair");
-  await packet("bair", "bbr", C.trust, 600); if (!alive()) return;
-  flash("bbr");
-  document.getElementById("taint-chip").classList.add("on");
-  say("6/10  The airlock authenticates the remote broker, signs, and forwards. The buyer broker marks the session TAINTED.");
-  await psleep(1400); if (!alive()) return;
-
-  say("7/10  The vendor broker publishes the quote; the bus returns it to the buyer airlock.");
-  await packet("vag", "vbr", C.agent); if (!alive()) return;
-  await packet("vbr", "bus", C.mesh); if (!alive()) return;
-  await packet("bus", "bair", C.mesh); if (!alive()) return;
-  await packet("bair", "bag", C.agent); if (!alive()) return;
-  flash("bag");
-  say("7/10  The quote cannot clear the taint. Only the buyer broker's admin reset can.");
-  await psleep(1200); if (!alive()) return;
-
-  say("8/10  The buyer proposes place_order to its broker. The tainted external write requires human approval.");
-  await packet("bag", "bbr", C.trust); if (!alive()) return;
-  await packet("bbr", "bridge", C.trust); if (!alive()) return;
-  flash("bridge");
-  await packet("bridge", "hitl", C.mesh); if (!alive()) return;
-  glow("hitl"); flash("hitl");
-  say("8/10  The intent is scoped to the buyer broker, the exact arguments, and the session.");
-  await psleep(1200); if (!alive()) return;
-
-  say("9/10  Priya approves the exact arguments on the HITL board.");
-  await packet("priya", "hitl", C.human, 1800); if (!alive()) return;
-  say("9/10  The approval returns to the buyer broker. Maker ≠ checker.");
-  await packet("hitl", "bridge", C.ok, 700); if (!alive()) return;
-  await packet("bridge", "bbr", C.ok, 700); if (!alive()) return;
-  await psleep(600); if (!alive()) return;
-
-  say("10/10  Only the buyer broker executes place_order, against the buyer's procurement system.");
-  await packet("bbr", "bmcp", C.ok, 800); if (!alive()) return;
-  await packet("bmcp", "bcore", C.ok, 800); if (!alive()) return;
-  flash("bcore");
-  say("10/10  ORD-0001 placed: VENDOR-EU + CARRIER-ALT, 472,100 USD, 21-day ETA.");
-  await psleep(700); if (!alive()) return;
-  say("10/10  The buyer broker publishes task.completed; the bus fans it out.");
-  await packet("bag", "bbr", C.trust, 600); if (!alive()) return;
-  await packet("bbr", "bus", C.mesh, 700); if (!alive()) return;
-  await packet("bus", "vair", C.mesh, 700); if (!alive()) return;
-  await packet("vair", "vag", C.agent, 700); if (!alive()) return;
-  say("10/10  Verified, broadcast delivered, task completed.");
-  await psleep(1200); if (!alive()) return;
-
-  say("Done. Each organisation kept its own broker and core-system credentials. The reference implementation collapses these pairs into one central broker; see docs/DIAGRAMS.md sections 1 and 2.");
+  SPEED = 1; rewinding = false;
+  clearVisuals();
+  if (from > 0) {
+    label.textContent = "⏮ Rewinding to step " + (from + 1) + " of " + FLOW.length +
+                        " — replaying the earlier beats at speed.";
+    rewinding = true; SPEED = 15; syncBack(); pauseBtn.disabled = true;
+    for (let i = 0; i < from; i++) {
+      currentStep = i;
+      await FLOW[i](alive); if (!alive()) return;
+    }
+    rewinding = false; SPEED = 1; pauseBtn.disabled = false; syncBack();
+  }
+  for (let i = from; i < FLOW.length; i++) {
+    currentStep = i; syncBack();
+    await FLOW[i](alive); if (!alive()) return;
+  }
+  currentStep = FLOW.length - 1;
+  say("Done. Six organisations, six brokers, six airlocks, six org-scoped systems of record. Agents sandboxed to their airlock + broker; brokers isolated from each other. See docs/DIAGRAMS.md.");
   Object.keys(NODES).forEach((n) => glow(n, false));
   finish();
 }
@@ -374,25 +443,33 @@ async function run() {
 let runToken = 0, busy = false;
 function finish() {
   busy = false; setPaused(false);
+  SPEED = 1; rewinding = false;          // in case a run was cancelled mid-rewind
   playBtn.disabled = false; pauseBtn.disabled = true;
+  syncBack();
 }
-playBtn.addEventListener("click", async () => {
-  if (busy) return;
-  busy = true; playBtn.disabled = true; pauseBtn.disabled = false;
+async function startPlay(from) {
+  runToken++;                            // cancel any in-flight animation
+  busy = true; started = true; setPaused(false);
+  playBtn.disabled = true; pauseBtn.disabled = false;
+  syncBack();
   try {
-    await run();
+    await play(from);
   } catch (err) {
     console.error(err);
     say("Animation stopped: " + (err && err.message ? err.message : String(err)));
     finish();
   }
+}
+playBtn.addEventListener("click", () => { if (busy) return; startPlay(0); });
+backBtn.addEventListener("click", () => {
+  if (!started || rewinding || currentStep <= 0) return;
+  startPlay(Math.max(0, currentStep - 1));
 });
-pauseBtn.addEventListener("click", () => { if (busy) setPaused(!paused); });
+pauseBtn.addEventListener("click", () => { if (busy && !rewinding) setPaused(!paused); });
 document.getElementById("restart").addEventListener("click", () => {
-  runToken++;                                  // cancels the current run
-  svg.querySelectorAll(".packet").forEach((d) => d.remove());
-  document.getElementById("taint-chip").classList.remove("on");
-  Object.values(nodeEls).forEach((n) => n.classList.remove("hot", "pulse"));
+  runToken++;                            // cancels the current run
+  clearVisuals();
+  currentStep = 0; started = false;
   finish();
   say("Restarted — press Play to run the flow again.");
 });

@@ -447,6 +447,7 @@ The federated target keeps the same invariants but scopes them per organisation:
 | T16 | Cross-agent quote spoofing | bus signature + expected-agent correlation in `peer_payloads` | `test_peer_payloads_rejects_unexpected_agents` |
 | T17 | Agent spoofs another organisation in a PTC envelope | broker resolves org from the registry and treats a claim mismatch as taint | `test_org_spoof_in_envelope_is_rejected` |
 | T18 | Agent bypasses broker egress and publishes directly to the bus | `BUS_REQUIRE_EGRESS=1` rejects direct publishes; bus verifies the broker signature on egress | `test_direct_send_rejected_when_egress_required` |
+| T19 | **Inbox flooding (availability)**: an authenticated agent (A2) floods a victim's inbox through its broker egress | partial: bus inbox bounded (1000, drop-oldest) and pull-based consumption protect memory; every message is attributable (broker-signed, `from_agent` = verified token, audited) and the rogue can be admin-retired. **Remediation not implemented** — see residual below | — (documented residual) |
 
 ### Residual risks (documented, not solved in this reference)
 
@@ -466,11 +467,36 @@ The federated target keeps the same invariants but scopes them per organisation:
   fully compromised broker can also fabricate publishes on behalf of any agent.
   The broker audit chain records the original and published payload hashes, and
   the helper PTC envelopes on quote data remain independently signed.
-- The HITL board is unauthenticated in the demo. It is the human-facing
-  component and must be placed behind SSO in any real deployment.
+- The HITL board is unauthenticated in the demo, but org-scoped: the instance
+  (`hitl-buyer`) sits on the buyer org network only, reachable by the
+  approval-bridge and the human via the published port — other organisations
+  and sandboxed agents have no route to it (`demo/verify_topology.sh` asserts
+  this). This shrinks the unauthenticated-board blast radius to buyer-org
+  components. It remains the human-facing component and must still be placed
+  behind SSO in any real deployment.
 - The broker is a single trust anchor: a fully compromised broker can rewrite
   its own state and audit chain. Signed checkpoints exported to an external
   sink reduce this risk but do not eliminate it.
+- **Inbox flooding (T19) is an unmitigated availability risk.** A rogue but
+  authenticated agent publishing at volume through its (honest) broker egress
+  can (a) evict a victim's legitimate messages — the bus inbox is a bounded
+  `deque(maxlen=1000)` with drop-oldest, so a burst landing inside one poll
+  interval starves the victim's task (e.g. quotes never reach the buyer), and
+  (b) spawn one handler thread per `rfq.request`/`route.request` in the victim
+  agent (unbounded thread-per-message dispatch). Confidentiality and integrity
+  are unaffected; the attacker is fully attributable (broker-signed egress,
+  audited publishes) and can be admin-retired, but nothing rate-limits the
+  volume. Planned remediation, in enforcement order: per-(sender→recipient)
+  quotas at the broker egress (the natural policy point — the blueprint's
+  airlock spec already lists "quotas"); fair per-sender inbox quotas at the bus
+  instead of one drop-oldest deque; a bounded worker pool plus per-`task_id`
+  coalescing in the agent runtime; per-sender publish counters in bus stats for
+  detection. The mesh tokens' 24 h TTL (registry default) is a related
+  liveness gap: an expired token leaves a running agent stuck at
+  `connected: true` with failing polls, and the registry's active-name 409
+  blocks re-onboarding — recovery is a clean volume reset
+  (`guided_demo.zsh --reset`), or pre-provisioned/re-issueable identities in
+  production.
 - The edge is a mock. Its data and persistence are not a real ERP/MES.
 
 ---
@@ -487,7 +513,8 @@ The federated target keeps the same invariants but scopes them per organisation:
   session.
 - **Threat tests**: one test per T1–T18 in the table, using the same in-thread
   stack. The tests are negative by design: they assert that the attack is
-  denied or requires approval.
+  denied or requires approval. T19 (inbox flooding) is documented as a
+  residual without a test until its remediation is implemented.
 - **Running-stack evals**: the scenario over the real deployment, with the
   injection assertion and audit verification.
 

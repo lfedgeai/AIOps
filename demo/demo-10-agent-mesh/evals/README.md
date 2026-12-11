@@ -28,8 +28,10 @@ EVALS_REQUIRE_STACK=1 .venv/bin/pytest evals -q
 ```
 
 URLs come from the standard env vars (`MESH_REGISTRY_URL`, `AIRLOCK_URL`,
-`BROKER_URL`, `BUYER_URL`/`DIAGNOSTICS_URL`, `LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL`/
-`CORE_SYSTEMS_URL`, `MESH_HITL_URL`, `MESH_BUS_URL`, ...) with localhost
+`BROKER_URL` (the buyer org's broker), `BUYER_URL`/`DIAGNOSTICS_URL`,
+`LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL`/`CORE_SYSTEMS_URL` (the buyer org's
+edge), `VENDOR_APAC_CORE_URL` (the vendor-apac org's edge, for the injection
+proof), `MESH_HITL_URL`, `MESH_BUS_URL`, ...) with localhost
 defaults, so the same suite targets any mode. The broadcast test additionally
 needs the bus to be host-reachable (local mode; podman/k8s keep 8101 internal —
 it skips there).

@@ -13,26 +13,44 @@ implement exactly what is written here. Common Pydantic models live in
 
 ## Port & service map
 
-| Service | Default port | Directory |
+Federated deployment: **one airlock, broker, mcp-tools, and core-systems per
+organisation**, plus a shared plane. Agent ports are unchanged from the central
+deployment; per-org services use the blocks below.
+
+| Service | Default port | Directory / env |
 |---|---|---|
-| mesh-registry | 8100 | `mesh/registry` |
-| mesh-bus | 8101 | `mesh/bus` |
-| mesh-state | 8102 | `mesh/state` |
-| mesh-hitl | 8103 | `mesh/hitl` |
-| broker | 8080 | `trust/broker` |
-| airlock | 8082 | `trust/airlock` |
-| approval-bridge | 8084 | `trust/approval-bridge` |
-| buyer-agent | 8090 | `agents/logistics-agents` (`AGENT_ROLE=buyer`) |
-| vendor-apac | 8091 | `agents/logistics-agents` (`AGENT_ROLE=vendor`, `AGENT_PROFILE=VENDOR-APAC`) |
-| carrier-sea | 8092 | `agents/logistics-agents` (`AGENT_ROLE=carrier`, `AGENT_PROFILE=CARRIER-SEA`) |
-| vendor-eu | 8093 | `agents/logistics-agents` (`AGENT_ROLE=vendor`, `AGENT_PROFILE=VENDOR-EU`) |
-| vendor-us | 8097 | `agents/logistics-agents` (`AGENT_ROLE=vendor`, `AGENT_PROFILE=VENDOR-US`) |
-| carrier-alt | 8094 | `agents/logistics-agents` (`AGENT_ROLE=carrier`, `AGENT_PROFILE=CARRIER-ALT`) |
-| mcp-tools | 8095 | `agents/mcp-tools` |
-| logistics-participants-core-systems | 8096 | `agents/logistics-participants-core-systems` |
-| stub-llm | 8099 | `platform/gateway/stub-llm` |
-| litellm gateway | 4000 | `platform/gateway/litellm` |
+| mesh-registry | 8100 | `mesh/registry` (shared) |
+| mesh-bus | 8101 | `mesh/bus` (shared) |
+| mesh-state | 8102 | `mesh/state` (shared) |
+
+| approval-bridge | 8084 | `trust/approval-bridge` (shared; dials the buyer broker) |
+| stub-llm | 8099 | `platform/gateway/stub-llm` (shared) |
+| litellm gateway | 4000 | `platform/gateway/litellm` (shared) |
 | otel-collector | 4317 (gRPC) / 4318 (HTTP) | `platform/observability` |
+
+Per organisation (`<short>` = buyer, vendor-eu, vendor-apac, vendor-us,
+carrier-alt, carrier-sea; the declarative source is
+`platform/sandbox/agents.json`):
+
+| Org | airlock | broker | mcp-tools | core-systems | agent |
+|---|---|---|---|---|---|
+| buyer-org | 8082 (NodePort) | 8080 | 8110 | 8111 | 8090 |
+| vendor-eu-org | 8120 | 8121 | 8122 | 8123 | 8093 |
+| vendor-apac-org | 8130 | 8131 | 8132 | 8133 | 8091 |
+| vendor-us-org | 8140 | 8141 | 8142 | 8143 | 8097 |
+| carrier-alt-org | 8150 | 8151 | 8152 | 8153 | 8094 |
+| carrier-sea-org | 8160 | 8161 | 8162 | 8163 | 8092 |
+
+Buyer-org-only services (the approval plane of the organisation that owns the
+write gate): **`hitl-buyer` 8103** (NodePort 30103; the human board) and
+**`approval-bridge` 8084** (its only mesh client). Both sit on
+`superbp-org-buyer` only — see the hitl-buyer section below.
+
+Podman networks: `superbp-org-<short>` (org services + every shared service,
+multi-homed), `superbp-control` (the six airlocks only), and
+`superbp-sandbox-<short>` (agent + own airlock + own broker — the OpenShell-style
+agent sandbox; see `demo/verify_topology.sh`). Brokers share no network with any
+other broker or foreign airlock: broker-to-broker is impossible at L3.
 
 Every service exposes `GET /healthz` → `200 {"status": "ok", "service": "<name>"}`.
 
@@ -65,6 +83,22 @@ ToolResult:     status("ok"|"denied"|"require_approval"|"error"), tool, result(a
                 reason?, intent_id?, ptc(PTCEnvelope|None), audit_seq(int?)
 TaskSessionRequest:  task_id, ttl_seconds?
 TaskSessionResponse: session_id, session_token, expires_at
+SessionGrantRequest: orgs[list[str]], tools[list[str]]
+SessionGrant:    grant_id, session_id, task_id, owner_org, owner_broker_id,
+                 audience_org, audience_broker_id, allowed_tools[list[str]],
+                 issued_at, expires_at, signature(b64|None)
+                 — Ed25519-signed by the OWNER broker's key
+                 (superbp_common.crypto.sign_control); authorises READS only,
+                 for agents of the audience org, on the allowlisted tools.
+ReadReceipt:     receipt_id, grant_id, session_id, task_id, owner_org,
+                 owner_broker_id, caller_org, caller_broker_id, data_org, tool,
+                 result_hash(sha256 hex of canonical result), issued_at,
+                 signature(b64|None) — Ed25519-signed by the HELPER broker's key;
+                 proves which organisation's system produced the data.
+ControlRelayRequest: destination_org, kind("grant"|"receipt"), message(dict)
+                 — local broker -> own airlock; the airlock signs the relay hop
+                 to the peer org's airlock (X-Relay-Signature over the canonical
+                 body). Brokers never dial brokers or foreign airlocks.
 GALGrant:       agent_id, action_class, rung("recommend"|"in_loop"|"on_loop"|"out_of_loop"),
                 issued_at, expires_at?, evidence[list[str]], maker, checker, signature
 Intent:         intent_id, agent_id, action{tool, args}, reason, status
@@ -84,12 +118,20 @@ LogisticsTaskRequest: sku, quantity(int>0), destination, required_days(int>0),
 - **Identity**: each agent holds an Ed25519 signing keypair. Public key (b64) is
   registered at onboarding. `sign_message` signs the canonical JSON of the MeshMessage
   with `sig` removed; the bus verifies with the sender's registered public key.
-- **Bus egress signing**: agents publish through the broker (`POST /v1/bus/send`). The
-  broker applies egress policy, redacts proprietary fields, seals the payload, and signs
-  the envelope with its service key. The bus verifies the broker key when the request
-  carries `X-Bus-Egress-Token`. `from_agent` remains the originating agent, so delivery
-  and reply correlation do not change. With `BUS_REQUIRE_EGRESS=1`, direct agent
-  publishes are rejected. The broker is the only component with bus publish credentials.
+- **Bus egress signing**: agents publish through their org broker (`POST /v1/bus/send`).
+  The broker applies egress policy, redacts proprietary fields, seals the payload, and
+  signs the envelope with its service key. The egress request names the broker
+  (`X-Egress-Broker: <broker agent_id>`); the bus resolves that record from the
+  registry (must be role `broker` and active, key cached 60 s) and verifies the
+  envelope signature against it, in addition to comparing `X-Bus-Egress-Token` in
+  constant time. One bus therefore serves many brokers — one per organisation.
+  `from_agent` remains the originating agent, so delivery and reply correlation do not
+  change. With `BUS_REQUIRE_EGRESS=1`, direct agent publishes are rejected. The broker
+  is the only component with bus publish credentials.
+- **Control signing**: `control_signing_bytes(model)`, `sign_control(private_b64, model)`,
+  `verify_control(public_b64, model)` — the canonical JSON of the control model
+  (SessionGrant / ReadReceipt) with `signature` removed. Verifiers resolve the signing
+  broker's key from the registry (role `broker`) and check the org claims against it.
 - **P2P encryption**: `seal_to_agent(recipient_public_ed25519_b64, plaintext_bytes) -> b64`
   (Ed25519 pubkey → X25519 conversion + NaCl SealedBox) and `open_sealed(private_b64, b64)`.
 - **Group encryption (epochs)**: the bus keeps a symmetric epoch key (`SecretBox`).
@@ -104,9 +146,13 @@ LogisticsTaskRequest: sku, quantity(int>0), destination, required_days(int>0),
   - agents (buyer/vendors/carriers): their mesh identity; the verifier resolves
     `issuer` (agent_id) and its `org` through the registry;
   - airlock: a persistent service identity (`SUPERBP_DATA_DIR/keys/airlock.json`),
-    onboarded as role `airlock` capability `ptc-airlock`;
-  - broker: `issuer="svc:broker"`, key at `SUPERBP_DATA_DIR/keys/broker.json`, public key
-    at `GET /v1/identity`.
+    onboarded as role `airlock` capability `ptc-airlock`, org = the organisation it
+    fronts;
+  - broker: a persistent service identity (`SUPERBP_DATA_DIR/keys/broker.json`)
+    onboarded as role `broker` capabilities `bus-egress`+`ptc-control`, org = the
+    organisation it serves. `GET /v1/identity` returns
+    `{issuer, public_key, org, toolset}`. When not onboarded (offline tests) the
+    issuer falls back to `svc:broker-<org>`.
 - **Mesh tokens**: minted by the registry as `v1.<agent_id>.<hmac_b64url>` (HMAC-SHA256
   over `agent_id` with the registry secret; default TTL 24 h). The registry stores only
   the expiry, never the raw token. Services verify tokens by calling
@@ -118,7 +164,7 @@ LogisticsTaskRequest: sku, quantity(int>0), destination, required_days(int>0),
 |---|---|---|
 | `POST /v1/agents/onboard` | `OnboardRequest` | `201 OnboardResponse` — stores AgentRecord (status `active`), returns mesh token once. `409` if name already active. `403` if `ENROLLMENT_SECRET` set and mismatched. |
 | `POST /v1/agents/{agent_id}/heartbeat` | Bearer token; `{status_hint?, workload?}` | `200 {ok: true, last_heartbeat}` |
-| `GET /v1/agents` | `?status=active&capability=vendor-rfq&zone=` | `200 {agents: [AgentRecord]}` |
+| `GET /v1/agents` | `?status=active&capability=vendor-rfq&zone=&role=&org=` | `200 {agents: [AgentRecord]}` — `role` (equality) and `org` (equality) support the federated topology: brokers resolve a partner org's broker (`role=broker&org=...`), agents resolve their own org's airlock (`role=airlock&org=...`). |
 | `GET /v1/agents/{agent_id}` | — | `200 AgentRecord` / `404` |
 | `POST /v1/agents/{agent_id}/retire` | Bearer token of that agent (or `X-Admin-Token`) | `200 {ok, status: "retired"}` — status → `retired`; tokens invalidated. |
 | `POST /v1/tokens/verify` | `{token}` | `200 {valid: bool, agent_id?, name?, status?}` |
@@ -150,10 +196,13 @@ only for `msg_type` in `{task.completed, task.failed, mesh.announcement}`; `task
 / `task.result` / `rfq.*` / `route.*` are p2p only. `BUS_MAX_MESSAGE_AGE_SECONDS`
 (default 300) bounds signed-message replay.
 
-Egress auth: the bus fetches the broker public key from `BROKER_IDENTITY_URL`
-(`GET /v1/identity`, cached 60 s) and compares `X-Bus-Egress-Token` in constant
-time. The token is a service credential, not an agent identity. The broker still
-authenticates the originating agent with its mesh token before it publishes.
+Egress auth: the request must carry `X-Bus-Egress-Token` (compared in constant
+time) **and** `X-Egress-Broker: <broker agent_id>`. The bus resolves that broker's
+public key from the registry (record must be active with role `broker`; cached
+60 s) and verifies the envelope signature with it. A missing header is
+`401 missing egress broker identity`; a non-broker or retired identity is
+`401 unknown or inactive egress broker`. One bus serves many brokers — one per
+organisation — and each broker's egress verifies against its own key.
 
 ## mesh-state (8102) — state lifecycle
 
@@ -171,7 +220,15 @@ Shared ownership: a transfer completes after the new owner acks and, if `co_owne
 non-empty, a majority of co-owners acks. All transitions are hash-chained in
 `SUPERBP_DATA_DIR/state-audit.jsonl`.
 
-## mesh-hitl (8103) — human in the loop
+## hitl-buyer (8103) — human in the loop (BUYER ORG)
+
+The HITL board belongs to the organisation whose broker holds the write gate.
+In this use case that is the buyer: the instance runs as `hitl-buyer` on the
+buyer org network only (podman) / behind the `hitl-buyer-ingress` NetworkPolicy
+(k8s), reachable by the approval-bridge (its only mesh client) and by humans
+via the published port / NodePort. Other organisations and sandboxed agents
+have no route to it (`demo/verify_topology.sh` asserts this). The board
+*software* is shared — one `mesh-hitl` image — the instance is org-owned.
 
 | Method & path | Body | Response |
 |---|---|---|
@@ -185,27 +242,31 @@ non-empty, a majority of co-owners acks. All transitions are hash-chained in
 Decisions are append-only; `decided_by` is a free-text human identity. **The board is
 unauthenticated in this reference and must be placed behind SSO in production.**
 
-## trust/broker (8080) — GAL policy decision point + tool execution + bus egress
+## trust/broker — GAL policy decision point + tool execution + bus egress (one per org)
 
 The **only** component that executes tools and the only component that publishes
-A2A messages to the bus. Agents authenticate with their mesh token; the broker
-resolves the caller's agent_id via the registry.
+A2A messages to the bus. **Federated deployment**: one broker per organisation
+(`BROKER_ORG`), serving only its own org's agents (403 otherwise), deciding only
+its own toolset (`BROKER_TOOLSET`: `buyer` | `vendor` | `carrier` | `full`), and
+holding only its own org's MCP credentials. Agents authenticate with their mesh
+token; the broker resolves the caller's agent_id and org via the registry.
 
-This contract describes the **reference implementation**: one broker for all six
-agents, holding credentials for every participant's core system. The blueprint
-target is one broker per organisation, with each broker holding only its own
-organisation's credentials and helper brokers sending signed read receipts to the
-task owner's broker through the receiving organisation's airlock. Broker-to-broker
-control calls enter through the airlock, never directly. The target topology is in
-[`DIAGRAMS.md`](DIAGRAMS.md) section 1. The message and session model does not
-change: the owner broker remains the session authority, and helper brokers execute
-their own organisation's reads.
+Cross-organisation control (session grants out, read receipts in) transits the
+airlocks and never dials another broker:
+
+```
+owner broker ──(own airlock /v1/control/relay)──▶ peer airlock ──(signed forward)──▶ helper broker
+helper broker ──(own airlock /v1/control/relay)──▶ owner airlock ──(signed forward)──▶ owner broker
+```
 
 | Method & path | Auth | Body / response |
 |---|---|---|
-| `POST /v1/call` | Bearer token | `ToolCall` → `200 ToolResult` (see PDP matrix) |
-| `POST /v1/bus/send` | Bearer token | `BusPublishRequest` → `200 BusPublishResponse`. Applies the egress policy, redacts proprietary fields, seals, signs with the broker key, and relays to the bus. `403` on a policy or recipient violation; `502` when the bus is unavailable. |
-| `POST /v1/tasks/{task_id}/session` | Bearer token | `TaskSessionRequest` → `TaskSessionResponse` |
+| `POST /v1/call` | Bearer token (own org) | `ToolCall` → `200 ToolResult` (see PDP matrix) |
+| `POST /v1/bus/send` | Bearer token (own org) | `BusPublishRequest` → `200 BusPublishResponse`. Applies the egress policy, redacts proprietary fields, seals, signs with the broker key, names itself via `X-Egress-Broker`, and relays to the bus. `403` on a policy or recipient violation; `502` when the bus is unavailable. |
+| `POST /v1/tasks/{task_id}/session` | Bearer token (own org) | `TaskSessionRequest` → `TaskSessionResponse` |
+| `POST /v1/tasks/{task_id}/grants` | Bearer token (own org; session owner only) | `SessionGrantRequest` → `200 {grants: [{org, grant_id, session_id, delivered, broker, detail?}]}` — signs one SessionGrant per helper org and delivers it through the own airlock's control relay |
+| `POST /v1/control/grant` | own airlock only: `X-Control-Token` + `X-Airlock-Signature`/`X-Airlock-Ts`/`X-Airlock-Issuer` (registry role=airlock, own org, ±300 s) over the raw body | `{kind: "grant", message: SessionGrant}` → `200 {ok}` — stores the inbound grant. `401` without a valid own-airlock signature: **a broker dialing this endpoint directly is rejected** |
+| `POST /v1/control/receipt` | own airlock only (same as above) | `{kind: "receipt", message: ReadReceipt}` → `200 {ok, tainted?}` — records the receipt and applies the taint rule |
 | `GET /v1/intents` | — | `?status=pending` → `{intents: [Intent]}` |
 | `GET /v1/intents/{id}` | — | `Intent` / `404` |
 | `POST /v1/intents/{id}/decision` | `X-Bridge-Token` | `{approve, decided_by, note?}` → `200 ToolResult` |
@@ -215,9 +276,33 @@ their own organisation's reads.
 | `POST /v1/grants/{agent_id}/demote` | `X-Admin-Token` | `200 GALGrant` |
 | `GET /v1/audit` | — | `?limit=100` → `{records: [AuditRecord]}` |
 | `GET /v1/audit/verify` | — | `{valid, length, first_bad_seq?}` |
-| `GET /v1/audit/checkpoint` | — | signed `{seq, hash, issuer: "svc:broker", signature}` |
-| `GET /v1/identity` | — | `{issuer: "svc:broker", public_key}` |
-| `GET /v1/manifest` | — | tool classification manifest |
+| `GET /v1/audit/checkpoint` | — | signed `{seq, hash, issuer, signature}` |
+| `GET /v1/identity` | — | `{issuer, public_key, org, toolset}` |
+| `GET /v1/manifest` | — | tool classification manifest, scoped to `BROKER_TOOLSET` |
+
+### Sandbox relays (agents that may only reach their airlock + broker)
+
+Sandboxed agents route all shared-plane traffic through their org broker. Every
+relay authenticates the caller's mesh token and **rejects foreign-org agents
+(403)**; authenticated relays forward the caller's Bearer to the upstream
+service, so ownership and audit semantics are unchanged:
+
+| Method & path | Forwards to |
+|---|---|
+| `POST /v1/relay/onboard` | registry `/v1/agents/onboard` — the body's `org` must equal `BROKER_ORG` |
+| `POST /v1/relay/tokens/verify` | registry `/v1/tokens/verify` |
+| `POST /v1/relay/heartbeat` | registry `/v1/agents/{caller}/heartbeat` |
+| `GET /v1/relay/agents[?capability=&role=&org=]` | registry `/v1/agents` |
+| `GET /v1/relay/agents/{agent_id}` | registry `/v1/agents/{id}` |
+| `GET /v1/relay/inbox` | bus `/v1/inbox/{caller}` |
+| `GET /v1/relay/bus/keys/current` | bus `/v1/keys/current` |
+| `POST /v1/relay/state/{key}/save` | state `/v1/state/{key}/save` |
+| `GET /v1/relay/state/{key}/load` | state `/v1/state/{key}/load` |
+| `POST /v1/relay/llm/{path}` | LLM gateway `{SUPERBP_LLM_URL}/{path}` — the caller's `Authorization` must match `SUPERBP_LLM_API_KEY` when set |
+
+The broker is inside the agent's trust boundary for relayed traffic (it already
+verifies the agent's bearer token on every call). Message sends do not need a
+relay: they already go through `POST /v1/bus/send`.
 
 ### Bus egress policy
 
@@ -255,24 +340,40 @@ remain independently signed by the helper agents.
 | `place_order` | write | external | **no** | `order-write` |
 | `mesh_status` | read | internal | — | `mesh-read` |
 
-### Task sessions and taint
+### Task sessions, grants, receipts, and taint
 
-- The task owner calls `POST /v1/tasks/{task_id}/session` at task start and receives a
-  random `session_token`. The broker stores `{session_id, task_id, owner_agent_id,
-  owner_org, tainted: false, expires_at}`; only a SHA-256 hash of the token is
-  persisted.
-- The owner sends the token to vendors/carriers inside the sealed RFQ/route request.
-  Any authenticated agent may use the token for **reads**; only the owner may use it
-  for **writes**.
-- Any external read through the broker (by the owner or a helper) sets `tainted=true`
-  on the task session. A read from a system inside the caller's own organisation does
-  not taint the session: the broker compares the caller's registry `org` with the
-  `org` field on the tool result and treats a match as internal.
-- A PTC envelope from a different organisation taints the session at the receiver.
-  The broker resolves the issuer's `org` from the registry and treats the registry as
-  authoritative. An envelope whose `org` claim differs from the registry is treated as
-  an organisation mismatch and taints the session. Same organisation → untainted.
-  Different organisation → tainted, whatever the sender's own trust label says.
+- The task owner calls `POST /v1/tasks/{task_id}/session` on its **own org's
+  broker** at task start and receives a random `session_token`. The broker stores
+  `{session_id, task_id, owner_agent_id, owner_org, tainted: false, expires_at,
+  grants: {}, receipts: []}`; only a SHA-256 hash of the token is persisted.
+  **The session token never leaves the owner's organisation.**
+- The owner asks its broker to authorise helper organisations:
+  `POST /v1/tasks/{task_id}/grants` with the helper orgs and tools. The owner
+  broker signs one `SessionGrant` per org and delivers it via its own airlock's
+  `/v1/control/relay` to the helper org's airlock, which applies the
+  service-profile gates and signs the forward to the helper broker. Grants
+  authorise **reads only**, for agents of the audience org, on the allowlisted
+  tools, until `expires_at`.
+- The RFQ/route request carries the `session_id` (never the token). A helper
+  agent calls its **own org's broker** with that session id; the helper broker
+  matches it against the stored grant (audience org, tool allowlist, expiry)
+  and executes the read against its own organisation's system.
+- The helper broker then signs a `ReadReceipt` (session, caller org, data org,
+  tool, result hash) and delivers it via its own airlock's relay to the owner
+  org's airlock → owner broker. **A receipt that cannot be delivered fails the
+  read closed** — the owner broker must see the receipt before it decides a
+  write.
+- The owner broker taints the session when a receipt's `data_org` or
+  `caller_org` differs from the owner org (`cross_org_read_receipt`), and when
+  a PTC envelope from a different organisation arrives
+  (`cross_org_ptc_envelope`). Envelope org claims are resolved from the
+  registry; a claim that differs from the registry is an organisation mismatch
+  and taints the session. Taint is monotonic: subsequent sources are recorded
+  as `session.taint_source` (already_tainted) so every boundary crossing is
+  audited.
+- A read from a system inside the caller's own organisation does not taint the
+  session: the broker compares the caller's registry `org` with the `org` field
+  on the tool result and treats a match as internal.
 - The taint is monotonic and broker-owned; a new `session_id`, a caller-set
   `ptc_envelopes[].taint`, or the agent-facing API cannot clear it.
 - Only `X-Admin-Token` on `/v1/sessions/{id}/reset` can clear a session, and the reset
@@ -280,16 +381,25 @@ remain independently signed by the helper agents.
 - `ptc_envelopes` are still verified for provenance: each envelope must carry a valid
   Ed25519 signature from `issuer`. Unsigned, unknown-issuer, or invalid envelopes are
   treated as tainted, never ignored.
+- Writes are owner-only (`owner_agent_id`), and any session with an issued grant
+  that has no receipt fails closed to `require_approval` (outstanding-grant
+  rule) — even when untainted and escalated.
 
 ### PDP decision matrix
 
 | Case | Condition | Decision |
 |---|---|---|
-| unknown tool | — | `denied` |
+| unknown tool / tool outside org toolset | — | `denied` |
+| caller org ≠ broker org | — | `403` (org gate, before the PDP) |
+| read under an inbound session grant | grant valid, tool allowed, caller in audience org | `allow` (helper org read, own system) + signed receipt to the owner broker |
+| read under a grant | tool not allowlisted / grant expired / caller not in audience | `denied` |
+| write under a session grant | — | `denied` (grants never authorise writes) |
 | read internal | — | `allow` |
 | read external, caller org ≠ result org | — | `allow` + **taint session** + signed PTC envelope |
 | PTC envelope org claim ≠ registry org | — | **taint session** (organisation mismatch) |
 | read external, caller org = result org | — | `allow`, no taint, internal PTC envelope |
+| read receipt with data org ≠ owner org | — | **taint session** (`cross_org_read_receipt`) |
+| write, session grant outstanding without receipt | — | `require_approval` (fail closed) |
 | write, tainted session | — | `require_approval` (auto-demote after 3 escalations) |
 | write, untainted, rung ≥ threshold | — | `allow` |
 | write, untainted, rung below | — | `require_approval` |
@@ -306,14 +416,48 @@ the grant is re-signed.
 
 `superbp_common.audit.HashChainAudit` — append-only JSONL at
 `SUPERBP_DATA_DIR/broker-audit.jsonl`; `hash = sha256(prev_hash + canonical(record))`.
-Every decision, grant change, task-session create/reset, and demotion is appended.
-`GET /v1/audit/checkpoint` returns a signed head hash for external anchoring.
+Every decision, grant change, task-session create/reset, control grant/receipt
+exchange, taint (including additional sources), and demotion is appended. Each of the
+six brokers keeps its own chain; `GET /v1/audit/checkpoint` returns a signed head hash
+for external anchoring.
 
-## trust/airlock (8082) — PTC receiver (9 gates)
+## trust/airlock — PTC receiver (9 gates) + cross-org control relay (one per org)
 
-Fronts the buyer agent (`AIRLOCK_UPSTREAM_URL`). Inbound `POST /chat` with headers
-`X-Airlock-Token`, `X-Sender-Identity`, `X-Message-Ts` (RFC 3339, ±300 s window),
-`X-Message-Id` (uuid for dedup), body `{"message": str, "meta": {}}`.
+**Federated deployment**: one airlock per organisation (`AIRLOCK_ORG`,
+`AGENT_NAME=airlock-<short>`). It has two ingress profiles and one egress relay:
+
+1. **Human ingress** (buyer org): fronts the buyer agent
+   (`AIRLOCK_UPSTREAM_URL`). Inbound `POST /chat` with headers `X-Airlock-Token`,
+   `X-Sender-Identity`, `X-Message-Ts` (RFC 3339, ±300 s window), `X-Message-Id`
+   (uuid for dedup), body `{"message": str, "meta": {}}`.
+
+2. **Cross-org control ingress** (every org): `POST /v1/control/grant` and
+   `POST /v1/control/receipt` receive control messages relayed by a peer
+   organisation's airlock (`X-Relay-Signature` over the raw body,
+   `X-Relay-Issuer` must resolve to an active registry record with role
+   `airlock`). The 9 gates run in order with a **service profile**:
+
+   | # | Gate (service profile) | Drop reason |
+   |---|---|---|
+   | 1 | Relay-hop signature by an active airlock | `authenticity_failed` |
+   | 2 | Audience: grant `audience_org` / receipt `owner_org` == `AIRLOCK_ORG` | `not_addressed_here` |
+   | 3 | Schema: the embedded control model validates | `malformed` |
+   | 4 | Freshness: issued within ±300 s and not expired | `expired` |
+   | 5 | Origin broker: embedded signature verifies against the registry (role `broker`, active) and the org claims match the registry | `unverified_origin_broker` / `org_mismatch` |
+   | 6 | Dedup by grant/receipt id (LRU) | silent |
+   | 7 | Injection screen | no-op for structured control data (documented) |
+   | 8 | Stamp provenance (control counters) | — |
+   | 9 | Emit: sign `{kind, message}` and POST to `AIRLOCK_BROKER_URL /v1/control/{kind}` with `X-Airlock-Signature`/`X-Airlock-Ts`/`X-Airlock-Issuer` + `X-Control-Token` | — |
+
+3. **Control relay egress**: `POST /v1/control/relay` — from the **local broker
+   only** (`X-Control-Token` compared in constant time with
+   `AIRLOCK_CONTROL_TOKEN`). Body `ControlRelayRequest{destination_org, kind,
+   message}`; the airlock resolves the peer org's airlock from
+   `AIRLOCK_CONTROL_PEERS` (`org=url,...`), signs the relay hop with its key,
+   and POSTs to `{peer}/v1/control/{kind}`. This is the only cross-org egress
+   path in the mesh — brokers never dial brokers or foreign airlocks.
+
+Human-profile gates (unchanged):
 
 | # | Gate | Drop reason |
 |---|---|---|
@@ -330,11 +474,14 @@ Fronts the buyer agent (`AIRLOCK_UPSTREAM_URL`). Inbound `POST /chat` with heade
 Gate 9 forwards `{"message", "meta": {..., "ptc": <signed envelope>}, "ts"}` as the
 exact canonical JSON body, with `X-Airlock-Signature`, `X-Airlock-Ts`, and
 `X-Airlock-Issuer` (the airlock's registered agent_id). The buyer verifies the
-signature and freshness; a direct unsigned `POST /chat` is rejected with `401`.
+signature and freshness **and that the issuer is its own organisation's airlock**
+(role `airlock`, org match, resolved through the broker's registry relay); a direct
+unsigned `POST /chat` is rejected with `401`.
 
 The airlock generates/loads `SUPERBP_DATA_DIR/keys/airlock.json` (0600) and onboards to
-the registry as role `airlock`, capability `ptc-airlock` (using `ENROLLMENT_SECRET`).
-`GET /stats` includes `issuer` and `onboarded`.
+the registry as role `airlock`, capability `ptc-airlock`, org `AIRLOCK_ORG` (using
+`ENROLLMENT_SECRET`). `GET /stats` includes `issuer`, `org`, `onboarded`, and
+`control` counters (relayed / received / forwarded / per-kind).
 
 ## trust/approval-bridge (8084)
 
@@ -343,17 +490,29 @@ Polls broker `GET /v1/intents?status=pending` (interval 2 s) → creates a `Hitl
 `POST /v1/intents/{id}/decision` with `X-Bridge-Token`. Idempotent; state persisted in
 `SUPERBP_DATA_DIR/bridge-state.json`. `GET /healthz`, `GET /status`.
 
-## agents/mcp-tools (8095) — MCP server (JSON-RPC over HTTP)
+## agents/mcp-tools — MCP server (JSON-RPC over HTTP), one per org
 
 Single endpoint `POST /mcp`, JSON-RPC 2.0, simplified MCP streamable-HTTP transport
 (POST-only; no session header required). Requires `X-Service-Token` when
-`MCP_TOOLS_TOKEN` is set.
+`MCP_TOOLS_TOKEN` is set — **per organisation** in the federated deployment
+(`demo-mcp-<short>`), paired with the org's own edge token.
 
 - `initialize` → `{protocolVersion: "2025-03-26", capabilities: {tools: {}}, serverInfo}`
 - `tools/list` → `{tools: [{name, description, inputSchema}]}`
 - `tools/call` `{name, arguments}` → `{content: [{type:"text", text}], structuredContent, isError}`
 
-Tools:
+**Org toolsets** (`MCP_TOOLSET`, default `full` — the original combined set for
+tests and single-edge mode). An org's server only advertises and executes the
+tools its organisation is the system of record for; other tools are
+`-32602 unknown tool for toolset`:
+
+| Toolset | Tools |
+|---|---|
+| `buyer` | `place_order`, `get_order`, `get_port_status`, `search_trade_knowledge`, `mesh_status` |
+| `vendor` | `get_vendor_quotes`, `mesh_status` |
+| `carrier` | `get_carrier_quotes`, `mesh_status` |
+
+Full tool list (toolset `full`):
 `get_vendor_quotes(vendor_id, sku, quantity)`,
 `get_carrier_quotes(carrier_id, origin, destination, quantity)`,
 `get_port_status(port_code)`, `search_trade_knowledge(query)`,
@@ -362,23 +521,32 @@ Tools:
 required_days, budget_usd)`,
 `mesh_status()`.
 
-The server sends `X-Service-Token` (`CORE_SYSTEMS_TOKEN`) to the logistics edge.
+The server sends `X-Service-Token` (`CORE_SYSTEMS_TOKEN`) to its organisation's
+logistics edge. `GET /healthz` includes the active `toolset`.
 
-## agents/logistics-participants-core-systems (8096) — mock vendor/carrier/procurement systems
+## agents/logistics-participants-core-systems — org-scoped systems of record
+
+One edge per organisation (`EDGE_ORG`). **Scoping**: a vendor/carrier org serves
+only its own participant's records; the buyer org keeps the full
+approved-supplier **catalog** (for `place_order` validation and `get_order`)
+plus the order book. The buyer edge refuses vendor/carrier quotes (`404` —
+"quotes are served by the participant organisations' systems of record"), and
+vendor/carrier edges refuse order writes (`403`). `EDGE_ORG` unset seeds the
+original combined dataset (tests, single-edge mode).
 
 | Method & path | Notes |
 |---|---|
-| `GET /vendors` | list vendors |
+| `GET /vendors` | list vendors (buyer edge: the supplier catalog) |
 | `GET /vendors/{id}` | vendor record + notes |
-| `GET /vendors/{id}/quotes?sku=&quantity=` | structured quote, `org`, and `adversarial_content_detected` |
+| `GET /vendors/{id}/quotes?sku=&quantity=` | structured quote, `org`, and `adversarial_content_detected` — **vendor orgs only** |
 | `GET /carriers` | list carriers |
 | `GET /carriers/{id}` | carrier record + notes |
-| `GET /carriers/{id}/quotes?origin=&destination=&quantity=` | route quote with `org` |
+| `GET /carriers/{id}/quotes?origin=&destination=&quantity=` | route quote with `org` — **carrier orgs only** |
 | `GET /ports/{code}` | port status |
 | `GET /kb/search?q=` | ranked trade/Incoterms bulletins |
-| `POST /procurement/orders` | **write**, `X-Service-Token` required; creates PO + shipment |
+| `POST /procurement/orders` | **write**, `X-Service-Token` required; **buyer org only**; creates PO + shipment |
 | `GET /procurement/orders/{id}` | order record |
-| `POST /seed` | idempotent reseed; `X-Service-Token` required when configured |
+| `POST /seed` | idempotent reseed (scoped); `X-Service-Token` required when configured |
 
 Seeded data: vendors **VENDOR-APAC** (`vendor-apac-org`, 4,000 available, 30-day lead,
 disrupted, injection in notes), **VENDOR-EU** (`vendor-eu-org`, 12,000, 3-day lead, USD 46.80,
@@ -398,43 +566,57 @@ One codebase, roles via `AGENT_ROLE=buyer|vendor|carrier`, profiles via
 `AGENT_PROFILE` (`BUYER-1`, `VENDOR-APAC`, `VENDOR-EU`, `VENDOR-US`, `CARRIER-SEA`,
 `CARRIER-ALT`) and `AGENT_ORG` (`buyer-org`, `vendor-apac-org`, `vendor-eu-org`,
 `vendor-us-org`, `carrier-sea-org`, `carrier-alt-org`).
-Startup: load/generate Ed25519 keypair (`SUPERBP_DATA_DIR/keys/`, 0600), onboard to the
-registry, fetch group key, start inbox poller (1 s) and heartbeats.
+
+**Sandboxed runtime**: an agent reaches ONLY its own org's airlock and broker
+(`BROKER_URL`; the declarative contract is `platform/sandbox/agents.json`).
+Startup: load/generate Ed25519 keypair (`SUPERBP_DATA_DIR/keys/`, 0600), onboard
+via the broker's `/v1/relay/onboard`, fetch the group key via
+`/v1/relay/bus/keys/current`, start the inbox poller (1 s, via
+`/v1/relay/inbox`) and heartbeats (via `/v1/relay/heartbeat`). LLM narration
+goes through the broker's `/v1/relay/llm/*` (`SUPERBP_LLM_URL` points at the
+broker relay path).
 
 | Method & path | Role | Notes |
 |---|---|---|
-| `POST /chat` `{message, meta}` | buyer | Airlock entry. Verifies `X-Airlock-Signature`/freshness and the signed `meta.ptc`; parses the sourcing task. `202 {task_id, status}`. |
+| `POST /chat` `{message, meta}` | buyer | Airlock entry. Verifies `X-Airlock-Signature`/freshness, that the issuer is the buyer org's airlock, and the signed `meta.ptc`; parses the sourcing task. `202 {task_id, status}`. |
 | `POST /task` `LogisticsTaskRequest` | buyer | Internal structured entry; requires `X-Internal-Token` when configured. |
 | `GET /task/{task_id}` | buyer | `{task_id, status, result?, intent_id?}`; requires `X-Internal-Token` when configured. |
 | `GET /status` | all | role, profile, org, agent_id, capabilities, mesh status, counters |
 | `GET /healthz` | all | — |
 
-### Collaboration protocol
+### Collaboration protocol (federated)
 
-1. Buyer creates a broker task session, saves task state (`mesh-state`, key
-   `task:<id>`), discovers vendors (`capability=vendor-rfq`) and carriers
-   (`capability=carrier-rfq`).
-2. Sends `rfq.request` to every vendor and `route.request` to every carrier
-   through the broker egress (`POST /v1/bus/send`, p2p-sealed), including the task
-   `session_token`. The broker redacts proprietary fields and signs the envelope.
-3. Vendor/carrier helpers call the broker `get_vendor_quotes` /
-   `get_carrier_quotes` with the task token. A read from the helper's own
-   organisation is internal and does not taint the session. Helpers sign their own
-   PTC envelope (`sender_class: agent`, `taint: false`, `org: <helper org>`) and
-   reply `rfq.quote` / `route.quote` through the broker egress (p2p-sealed) with
+1. Buyer creates a task session on its **own org's broker**, saves task state
+   (`mesh-state` via the broker relay, key `task:<id>`), discovers vendors
+   (`capability=vendor-rfq`) and carriers (`capability=carrier-rfq`) via the
+   broker relay.
+2. Buyer asks its broker to issue **session grants** for each helper org
+   (`POST /v1/tasks/{task_id}/grants`): vendor orgs get `get_vendor_quotes`,
+   carrier orgs get `get_carrier_quotes`. Grants travel
+   broker → own airlock → helper airlock → helper broker (signed at each hop).
+3. Buyer sends `rfq.request` to every vendor and `route.request` to every
+   carrier through the broker egress (`POST /v1/bus/send`, p2p-sealed),
+   including the task `session_id` — **never the session token**.
+4. Vendor/carrier helpers call their **own org's broker** with the session id;
+   the broker matches the stored grant and executes the read against its own
+   organisation's system, then returns a signed **read receipt** to the owner
+   broker (through the airlocks). Helpers sign their own PTC envelope
+   (`sender_class: agent`, `taint: false`, `org: <helper org>`) and reply
+   `rfq.quote` / `route.quote` through their broker egress (p2p-sealed) with
    structured findings and that envelope. Notes are returned as flagged data,
    never followed.
-4. Buyer runs deterministic selection over structured fields:
+5. Buyer runs deterministic selection over structured fields:
    vendor availability/disruption, carrier capacity, `lead_days + transit_days <=
    required_days`, and landed cost `unit_price*qty*(1+duty_rate) + freight <= budget`.
    Rank by landed cost, then ETA, then ids. No compliant pair → recommendation-only,
    `task.failed`, no write.
-5. Buyer calls `place_order` with the task session and all PTC envelopes.
-   The broker compares each envelope's organisation with the task session's
-   `owner_org`; a different organisation taints the session → `require_approval` →
-   HITL → execute → verify with `get_order` → broadcast `task.completed`
-   (group-sealed) → save final state.
-6. Resilience: key rotation, state save/load, ownership transfer, retire.
+6. Buyer calls `place_order` on its own broker with the task session and all PTC
+   envelopes. The owner broker has already tainted the session from the
+   cross-org read receipts (and taints again on cross-org envelopes) →
+   `require_approval` → HITL → the approval-bridge relays the decision → the
+   buyer broker executes on the buyer org's edge → verify with `get_order` →
+   broadcast `task.completed` (group-sealed) → save final state.
+7. Resilience: key rotation, state save/load, ownership transfer, retire.
 
 ### Deterministic selection (seeded demo)
 
@@ -474,43 +656,50 @@ Collector (`platform/observability`) forwards to Jaeger (optional).
 | `PORT` | per-service table | all |
 | `SUPERBP_DATA_DIR` | `./data` (containers `/data`) | stateful services |
 | `MESH_REGISTRY_URL` | `http://127.0.0.1:8100` | bus, state, hitl, broker, airlock, agents, mcp-tools |
-| `MESH_BUS_URL` | `http://127.0.0.1:8101` | broker, agents, approval-bridge |
-| `MESH_STATE_URL` | `http://127.0.0.1:8102` | agents |
+| `MESH_BUS_URL` | `http://127.0.0.1:8101` | broker, approval-bridge |
+| `MESH_STATE_URL` | `http://127.0.0.1:8102` | broker (state relay) |
 | `MESH_HITL_URL` | `http://127.0.0.1:8103` | approval-bridge |
-| `BROKER_URL` | `http://127.0.0.1:8080` | agents, approval-bridge |
-| `BUS_EGRESS_TOKEN` | `bus-egress-demo-token` | bus, broker (service credential for broker publishes) |
+| `BROKER_URL` | `http://127.0.0.1:8080` | agents (own org's broker), approval-bridge (buyer broker) |
+| `BUS_EGRESS_TOKEN` | `bus-egress-demo-token` | bus, every broker (transport credential; identity comes from `X-Egress-Broker` + signature) |
 | `BUS_REQUIRE_EGRESS` | `0` | bus (`1` rejects direct agent publishes) |
-| `BROKER_IDENTITY_URL` | `http://127.0.0.1:8080` | bus (broker public key for egress signature checks) |
 | `BUS_MAX_MESSAGE_AGE_SECONDS` | `300` | bus |
-| `MCP_TOOLS_URL` | `http://127.0.0.1:8095` | broker |
-| `CORE_SYSTEMS_URL` / `LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL` | `http://127.0.0.1:8096` | mcp-tools, demo |
-| `SUPERBP_LLM_URL` | `http://127.0.0.1:4000` | agents (LLMClient) |
+| `MCP_TOOLS_URL` | `http://127.0.0.1:8095` | broker (own org's mcp-tools) |
+| `CORE_SYSTEMS_URL` / `LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL` | `http://127.0.0.1:8096` | mcp-tools (own org's edge), demo |
+| `SUPERBP_LLM_URL` | `http://127.0.0.1:4000` | broker (LLM relay upstream); agents point it at `{broker}/v1/relay/llm` |
 | `SUPERBP_LLM_MODEL` | `stub-1` | agents |
 | `AGENT_ROLE` | `buyer` | logistics-agents |
-| `AGENT_NAME` | `<role>-agent` | logistics-agents |
+| `AGENT_NAME` | `<role>-agent` | logistics-agents, airlock (`airlock-<short>`), broker (`broker-<short>`) |
 | `AGENT_PROFILE` | role default | logistics-agents (vendor/carrier data row) |
 | `AGENT_ORG` | `` | logistics-agents (organisation for per-org trust boundaries) |
-| `AIRLOCK_TOKEN` | `airlock-demo-token` | airlock, demo |
-| `AIRLOCK_UPSTREAM_URL` | `http://127.0.0.1:8090` | airlock |
+| `BROKER_ORG` | `` (central/test mode) | broker — the organisation this broker serves; set in every federated deployment |
+| `BROKER_TOOLSET` | `full` | broker — `buyer` / `vendor` / `carrier` / `full`; unknown values fail closed at startup |
+| `AIRLOCK_ORG` | `` | airlock — the organisation this airlock fronts |
+| `AIRLOCK_BROKER_URL` | `` | airlock — local broker for control forwards |
+| `AIRLOCK_CONTROL_TOKEN` | `control-demo-token` | broker + its own airlock (org-internal control credential) |
+| `AIRLOCK_CONTROL_PEERS` | `` | airlock — `org=url,...` map of peer-org airlocks for the control relay |
+| `AIRLOCK_URL` | `` | broker — own org's airlock (the only cross-org control egress) |
+| `MCP_TOOLSET` | `full` | mcp-tools — `buyer` / `vendor` / `carrier` / `full` |
+| `EDGE_ORG` | `` (combined seed) | logistics-participants-core-systems — org scoping |
+| `AIRLOCK_TOKEN` | `airlock-demo-token` | airlock, demo (per org: `airlock-<short>-token`) |
+| `AIRLOCK_UPSTREAM_URL` | `http://127.0.0.1:8090` | buyer org's airlock (human ingress forward) |
 | `AIRLOCK_REQUIRE_SIGNATURE` | `1` | buyer |
 | `INTERNAL_API_TOKEN` | `` | buyer `/task` |
-| `TRUST_MAP` | `priya=human` | airlock |
+| `TRUST_MAP` | `priya=human` | buyer org's airlock |
 | `TRUST_MAP_STRICT` | `0` | airlock |
 | `SCREEN_ENABLED` | `0` | airlock (gate 7 ships OFF) |
-| `GRANT_TTL_SECONDS` | `3600` | broker |
+| `GRANT_TTL_SECONDS` | `3600` | broker (GAL grants and session grants) |
 | `TASK_SESSION_TTL_SECONDS` | `3600` | broker |
-| `BRIDGE_TOKEN` | `bridge-demo-token` | broker, approval-bridge |
-| `MCP_TOOLS_TOKEN` | `` | broker, mcp-tools |
-| `CORE_SYSTEMS_TOKEN` | `` | mcp-tools, logistics-participants-core-systems |
+| `BRIDGE_TOKEN` | `bridge-demo-token` | buyer broker, approval-bridge |
+| `MCP_TOOLS_TOKEN` | `` | broker, mcp-tools (per org: `demo-mcp-<short>`) |
+| `CORE_SYSTEMS_TOKEN` | `` | mcp-tools, logistics-participants-core-systems (per org: `demo-edge-<short>`) |
 | `BRIDGE_POLL_SECONDS` | `2.0` | approval-bridge |
-| `ENROLLMENT_SECRET` | `` (open) | registry, airlock, agents |
-| `ADMIN_TOKEN` | `mesh-admin` | bus, broker admin ops |
+| `ENROLLMENT_SECRET` | `` (open) | registry, airlocks, brokers, agents |
+| `ADMIN_TOKEN` | `mesh-admin` | bus, per-broker admin ops (`admin-<short>`) |
 | `TOKEN_TTL_SECONDS` | `86400` | registry |
 | `KEY_TTL_SECONDS` | `900` | bus |
-| `BUS_MAX_MESSAGE_AGE_SECONDS` | `300` | bus |
-| `SUPERBP_LLM_API_KEY` | `` | agents |
+| `SUPERBP_LLM_API_KEY` | `` | broker (relay key check), agents |
 | `LITELLM_MASTER_KEY` | `sk-superbp-demo` | litellm |
-| `SUPERBP_OTEL` | `0` | all |
+| `SUPERBP_OTEL` | `0` | all (sandboxed agents stay `0`: the collector is not on the allowlist) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://127.0.0.1:4318` | all |
 | `SUPERBP_SEED` | `1` | logistics-participants-core-systems |
 
@@ -522,8 +711,15 @@ Collector (`platform/observability`) forwards to Jaeger (optional).
 - kind: `KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster --config
   platform/kind/kind.yaml`. `platform/kind/deploy.sh` uses `podman save` + `kind load
   image-archive`.
-- Kubernetes exposure: only `airlock` (operator) and `mesh-hitl` (human board) are
-  NodePorts. Registry, broker, logistics-participants-core-systems, MCP tools, and agents are ClusterIP.
-  The demo uses `kubectl port-forward` for internal checks.
+- Kubernetes exposure: only the buyer org's `airlock` (operator) and `hitl-buyer`
+  (human board) are NodePorts. Registry, all brokers, mcp-tools servers, edges,
+  agents, and the shared bus/state are ClusterIP. The demo uses `kubectl port-forward`
+  for internal checks. Manifests are generated from `platform/sandbox/agents.json`
+  (`platform/manifests/gen_manifests.py`) and include NetworkPolicies mirroring the
+  podman isolation (agent sandbox, broker-to-broker denial).
 - The logistics-agent image is one image run six times with different
-  `AGENT_ROLE`/`AGENT_PROFILE`/`PORT`.
+  `AGENT_ROLE`/`AGENT_PROFILE`/`PORT`/`BROKER_URL`; the broker and airlock images are
+  each run six times with different `BROKER_ORG`/`AIRLOCK_ORG`.
+- Agent sandbox (podman): the agent's only network is `superbp-sandbox-<short>`;
+  on k8s, NetworkPolicy `agent-sandbox-<short>` + OpenShell values
+  (`platform/openshell/`). `demo/verify_topology.sh` verifies a running stack.

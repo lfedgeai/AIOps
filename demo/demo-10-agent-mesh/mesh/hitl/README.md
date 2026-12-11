@@ -1,5 +1,11 @@
 # mesh-hitl
 
+> **Deployment note (federated topology):** this package is the board *software*.
+> The instance that decides an organisation's write gates belongs to that
+> organisation — the demo deploys it as **`hitl-buyer`** on the buyer org
+> network only, with the approval-bridge as its sole mesh client and humans via
+> the published port. See `docs/DIAGRAMS.md` section 2 and `docs/DESIGN-CHOICES.md`.
+
 The **human-in-the-loop (HITL) intent board** of the Agent Mesh. Any component —
 the broker (via `trust/approval-bridge`), agents, or demo scripts — can request a
 human decision as a `HitlIntent`; humans decide via the REST API, the HTML board,

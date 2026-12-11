@@ -112,51 +112,81 @@ decision point is never a party being decided about. The reference
 implementation runs a single broker because one enforcement point is easier to
 test, audit, and demo deterministically.
 
-## 3. Known deviation from the blueprint topology
+## 3. The federated topology (formerly a known deviation)
 
 The use-case blueprint ([`use-cases/logistics.md`](../use-cases/logistics.md))
 describes every mesh node as an agent plus a **policy sidecar** with two
-functions: an *ingress/airlock* (mTLS, schema validation, injection
-classifiers, quotas) and an *egress/broker* (signing, policy decisions). Read
-as a topology, that is **one ingress airlock per broker and one egress broker
-per agent**: each organisation runs its own enforcement pair around its agent.
+functions: an *ingress/airlock* and an *egress/broker*. Read as a topology,
+that is **one ingress airlock and one egress broker per organisation**.
 
-**This reference implementation does not do that.** It centralises both
-functions:
+**This reference implementation now runs exactly that shape.** Earlier revisions
+centralised both functions (one airlock and one broker for all six agents) as a
+deliberate simplification; the federated restructure replaced it:
 
-- there is **one airlock**, at the human seam (Priya → buyer), not one per
-  broker;
-- there is **one broker** for all six agents. It is both the tool executor and
-  the bus egress, not one egress broker per agent.
+- **one airlock, one broker, one MCP tools server, and one org-scoped edge per
+  organisation** (six organisations). Each broker serves only its own org's
+  agents (403 otherwise), decides only its own toolset (`BROKER_TOOLSET`), and
+  holds only its own org's tool credentials. Each edge serves only its own
+  org's records (`EDGE_ORG`); the buyer edge keeps an approved-supplier catalog
+  for order validation but serves no quotes.
+- **the session token never leaves the owner's organisation.** Cross-org
+  helpers reference the session by id and read under a signed `SessionGrant`
+  issued by the owner broker; their broker executes the read on its own org's
+  system and returns a signed `ReadReceipt`. The owner broker owns the taint
+  state and the write decision, and must see a receipt for every issued grant
+  before it decides a write (fail closed).
+- **one tightening over the blueprint drawing:** cross-org control relays
+  airlock-to-airlock (`broker → own airlock → peer airlock → peer broker`),
+  signed at each hop and gated by the receiving airlock's service profile. The
+  drawing showed the owner broker dialing the vendor airlock directly; the
+  implementation goes further — a broker has no route to any foreign airlock or
+  broker at all. In podman mode this is enforced at L3 (brokers share no
+  network with other brokers/airlocks; `demo/verify_topology.sh` proves it from
+  inside the containers), and the broker's `/v1/control/*` surface accepts only
+  its own airlock's signed forward, so the prohibition also holds in local
+  process mode.
+- **sandboxed agents.** Each agent's only reachable peers are its own airlock
+  and broker (podman network `superbp-sandbox-<org>`; k8s NetworkPolicy +
+  OpenShell values; declarative contract in `platform/sandbox/agents.json`).
+  Registry discovery, bus inbox polling, mesh-state, heartbeats, and LLM calls
+  are relayed by the org broker (`/v1/relay/*`, same-org enforced). The broker
+  is therefore inside the agent's trust boundary for relayed traffic — it
+  already verifies the agent's bearer token on every call — and agent-process
+  telemetry stays off in the sandbox (relaying OTLP is future work).
 
-The egress function itself is implemented: agents publish through the broker,
-which applies content policy and signs the envelope. What is still centralised
-is the deployment shape, not the function. The target is drawn in
-[`DIAGRAMS.md`](DIAGRAMS.md) section 1: one airlock and one broker per
-organisation, each with its own MCP tools and core-system credentials, and
-signed read receipts between helper brokers and the task owner's broker through
-the receiving organisation's airlock. Broker-to-broker calls do not bypass the
-airlock.
+What the centralised version bought — one enforcement point that sees a whole
+task session by construction — is preserved where it matters: **within one task
+session the policy decision point is never a party being decided about**. The
+owner broker remains the single session authority; helper brokers never decide
+anything about the session, they only attest what they read.
 
-This deviation predates the documentation and was a deliberate simplification
-of the reference implementation, not an accident:
+Remaining decisions and deviations, deliberately kept:
 
-- one enforcement point is easier to test, audit, and demo deterministically;
-- the taint rule needs a vantage point that sees a whole task session, and in
-  a centralised deployment that vantage point exists by construction;
-- the demo fits on one machine as local processes or containers;
-- the single mock core-systems service can stand in for every participant's
-  system of record, so one broker can exercise every read and write. The central
-  broker therefore holds credentials for every participant's systems. A real
-  deployment must not do that.
+- the registry, bus, state, and LLM gateway are shared infrastructure (the
+  blueprint allows this: "the bus, registry, state ... can be shared
+  infrastructure");
+- the buyer org's edge holds a supplier catalog (approved prices) for order
+  validation — a procurement system of record — while live quotes belong to
+  the vendor/carrier organisations;
+- **the HITL board belongs to the buyer org, not the shared plane.** The
+  blueprint's "the HITL board can be shared infrastructure" is read here as
+  shared *software*, not a shared *instance*: the board executes one org's
+  GAL gates with that org's humans (maker ≠ checker is agent-vs-human within
+  the owner org; no cross-org human interaction exists in the model), so
+  there is no neutrality requirement — unlike the registry (neutral authority)
+  and the bus (carries traffic between endpoints). A shared unauthenticated
+  instance created an asymmetric risk: any org's compromised component could
+  approve the buyer's writes. The instance (`hitl-buyer`, one shared
+  `mesh-hitl` image) therefore sits on the buyer org network only, with the
+  approval-bridge as its sole mesh client and other organisations holding no
+  route to it (`demo/verify_topology.sh` asserts this). This is also the
+  shape that scales: any org that becomes a task owner runs its own board.
+  Production adds SSO in front of each org's board, which turns the
+  free-text `decided_by` into an authenticated human identity.
 
-**What conforming would involve.** Each organisation's agent would be fronted
-by its own ingress airlock and its own egress broker; task sessions would
-compose across broker boundaries; org attribution and taint would be agreed
-between brokers rather than computed in one place. Section 2c above describes
-this federated shape and when to choose it. The contract change rule in
-`AGENTS.md` applies: such a restructure must change `docs/CONTRACTS.md` and
-the affected services in the same change.
+The contract change rule in `AGENTS.md` applied: `docs/CONTRACTS.md`,
+`docs/DIAGRAMS.md`, the affected services, the demo scripts, and the k8s
+manifests changed together.
 
 ## 4. The airlock is a registry citizen
 
