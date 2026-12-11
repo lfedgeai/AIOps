@@ -1,9 +1,18 @@
-"""GAL Broker — FastAPI service (PDP + tool execution + audit, port 8080).
+"""GAL Broker — FastAPI service (PDP + tool execution + audit).
+
+One broker per organisation in the federated deployment (BROKER_ORG). It
+serves only its own organisation's agents, decides and executes only its
+organisation's toolset (BROKER_TOOLSET), and holds only its own organisation's
+MCP credentials. Cross-organisation control (session grants out, read receipts
+in) transits the org airlock — a broker never dials another broker.
 
 Endpoints (see docs/CONTRACTS.md, trust/broker):
     POST /v1/call                        Bearer mesh token; ToolCall -> ToolResult
     POST /v1/bus/send                    Bearer mesh token; egress publish
     POST /v1/tasks/{task_id}/session     Bearer mesh token; create a task session
+    POST /v1/tasks/{task_id}/grants      Bearer mesh token; issue session grants
+    POST /v1/control/grant               airlock-forwarded; store an inbound grant
+    POST /v1/control/receipt             airlock-forwarded; record a read receipt
     GET  /v1/intents[?status=]           list intents
     GET  /v1/intents/{id}                one intent
     POST /v1/intents/{id}/decision       X-Bridge-Token; {approve, decided_by, note?}
@@ -16,24 +25,44 @@ Endpoints (see docs/CONTRACTS.md, trust/broker):
     GET  /v1/audit/checkpoint            signed head hash (external anchoring)
     GET  /v1/identity                    broker PTC public key
     GET  /v1/manifest                    tool classification manifest
+
+Sandbox relays (agents that may only reach their org airlock + broker):
+    POST /v1/relay/onboard               forward onboarding to the registry
+    POST /v1/relay/tokens/verify         forward token verification
+    POST /v1/relay/heartbeat             forward heartbeat (Bearer passthrough)
+    GET  /v1/relay/agents[?capability=]  forward discovery
+    GET  /v1/relay/agents/{agent_id}     forward record lookup
+    GET  /v1/relay/inbox                 forward bus inbox poll (Bearer)
+    GET  /v1/relay/bus/keys/current      forward bus group-key fetch (Bearer)
+    POST /v1/relay/state/{key}/save      forward mesh-state save (Bearer)
+    GET  /v1/relay/state/{key}/load      forward mesh-state load (Bearer)
+    POST /v1/relay/llm/{path}            forward LLM gateway calls
     GET  /healthz
 """
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import UTC, datetime
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from superbp_common.config import load_service_settings
-from superbp_common.crypto import constant_time_equals
+from superbp_common.crypto import constant_time_equals, verify_bytes
 from superbp_common.mesh_client import MeshError
 from superbp_common.schemas import (
     BusPublishRequest,
     BusPublishResponse,
     GrantDemoteRequest,
     GrantEscalateRequest,
+    OnboardRequest,
+    ReadReceipt,
+    SessionGrant,
+    SessionGrantRequest,
     TaskSessionRequest,
     TaskSessionResponse,
     ToolCall,
@@ -42,7 +71,6 @@ from superbp_common.schemas import (
 from superbp_common.telemetry import setup_telemetry
 
 from .core import (
-    TOOL_MANIFEST,
     WRITE_THRESHOLDS,
     Broker,
     BrokerConfig,
@@ -56,11 +84,17 @@ SERVICE_NAME = "trust-broker"
 tracer, meter = setup_telemetry(SERVICE_NAME)
 settings = load_service_settings(SERVICE_NAME, 8080)
 
+AIRLOCK_CONTROL_WINDOW_SECONDS = 300.0
+
 
 class IntentDecisionRequest(BaseModel):
     approve: bool
     decided_by: str
     note: str | None = None
+
+
+class TokenVerifyRelayRequest(BaseModel):
+    token: str
 
 
 def _bearer_agent_id(broker: Broker, request: Request) -> str:
@@ -77,6 +111,58 @@ def _bearer_agent_id(broker: Broker, request: Request) -> str:
     if not agent_id:
         raise HTTPException(status_code=401, detail="invalid mesh token")
     return agent_id
+
+
+def _bearer_own_org_agent_id(broker: Broker, request: Request) -> str:
+    """Authenticate an agent AND require it to belong to this broker's org."""
+    agent_id = _bearer_agent_id(broker, request)
+    if broker.config.org:
+        org = broker.agent_org(agent_id)
+        if org != broker.config.org:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"this broker serves organisation {broker.config.org} only "
+                    f"(caller org: {org or 'unknown'})"
+                ),
+            )
+    return agent_id
+
+
+def _parse_ts(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+
+
+def _verify_own_airlock(broker: Broker, request: Request, raw: bytes) -> None:
+    """Control forwards arrive only from THIS org's airlock, signature-verified.
+
+    This is what makes broker-to-broker calls impossible: the broker's control
+    surface accepts exclusively its own airlock's signed forward (registry
+    role=airlock, org=own org, ±300 s freshness) over the org-internal control
+    token. A broker presenting its own credentials here is rejected.
+    """
+    token = request.headers.get("X-Control-Token")
+    if not token or not constant_time_equals(token, broker.config.control_token):
+        raise HTTPException(status_code=403, detail="invalid control token")
+    signature = request.headers.get("X-Airlock-Signature")
+    ts_raw = request.headers.get("X-Airlock-Ts")
+    issuer = request.headers.get("X-Airlock-Issuer")
+    if not signature or not ts_raw:
+        raise HTTPException(status_code=401, detail="missing airlock control signature")
+    ts = _parse_ts(ts_raw)
+    if ts is None or abs((datetime.now(UTC) - ts).total_seconds()) > (
+        AIRLOCK_CONTROL_WINDOW_SECONDS
+    ):
+        raise HTTPException(status_code=401, detail="stale airlock control signature")
+    key = broker.airlock_public_key(issuer)
+    if key is None or not verify_bytes(key, signature, raw):
+        raise HTTPException(status_code=401, detail="invalid airlock control signature")
 
 
 def _require_admin(cfg: BrokerConfig, token: str | None) -> None:
@@ -110,17 +196,211 @@ def create_app(config: BrokerConfig | None = None) -> FastAPI:
     def manifest() -> dict:
         return {
             "tools": [
-                {"name": name, **info} for name, info in TOOL_MANIFEST.items()
+                {"name": name, **info} for name, info in broker.tools.items()
             ],
+            "toolset": cfg.toolset,
+            "org": cfg.org,
             "write_thresholds": {
                 f"{scope}:{'reversible' if rev else 'irreversible'}": rung
                 for (scope, rev), rung in WRITE_THRESHOLDS.items()
             },
         }
 
+    # ------------------------------------------------------------ relays
+
+    def _passthrough(
+        method: str,
+        url: str,
+        *,
+        headers: dict | None = None,
+        json_body: dict | None = None,
+        params: dict | None = None,
+    ) -> JSONResponse:
+        try:
+            resp = broker.http.request(
+                method, url, headers=headers, json=json_body, params=params
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"upstream unreachable: {exc}"
+            ) from exc
+        try:
+            content = resp.json()
+        except ValueError:
+            content = {"detail": resp.text}
+        return JSONResponse(status_code=resp.status_code, content=content)
+
+    def _auth_headers(request: Request) -> dict[str, str]:
+        auth = request.headers.get("Authorization", "")
+        return {"Authorization": auth} if auth else {}
+
+    @app.post("/v1/relay/onboard", status_code=201)
+    def relay_onboard(req: OnboardRequest) -> JSONResponse:
+        """Forward agent onboarding to the registry (org-checked)."""
+        if cfg.org and req.org != cfg.org:
+            raise HTTPException(
+                status_code=403,
+                detail=f"this broker onboards agents of organisation {cfg.org} only",
+            )
+        return _passthrough(
+            "POST",
+            f"{cfg.registry_url}/v1/agents/onboard",
+            json_body=req.model_dump(),
+        )
+
+    @app.post("/v1/relay/tokens/verify")
+    def relay_verify_token(req: TokenVerifyRelayRequest) -> JSONResponse:
+        return _passthrough(
+            "POST",
+            f"{cfg.registry_url}/v1/tokens/verify",
+            json_body={"token": req.token},
+        )
+
+    @app.post("/v1/relay/heartbeat")
+    def relay_heartbeat(request: Request, body: dict) -> JSONResponse:
+        agent_id = _bearer_own_org_agent_id(broker, request)
+        return _passthrough(
+            "POST",
+            f"{cfg.registry_url}/v1/agents/{agent_id}/heartbeat",
+            headers=_auth_headers(request),
+            json_body=body,
+        )
+
+    @app.get("/v1/relay/agents")
+    def relay_list_agents(
+        request: Request,
+        capability: str | None = None,
+        status: str | None = "active",
+        role: str | None = None,
+        org: str | None = None,
+    ) -> JSONResponse:
+        _bearer_own_org_agent_id(broker, request)
+        params = {"status": status or "active"}
+        if capability:
+            params["capability"] = capability
+        if role:
+            params["role"] = role
+        if org:
+            params["org"] = org
+        return _passthrough(
+            "GET", f"{cfg.registry_url}/v1/agents", params=params
+        )
+
+    @app.get("/v1/relay/agents/{agent_id}")
+    def relay_get_agent(request: Request, agent_id: str) -> JSONResponse:
+        _bearer_own_org_agent_id(broker, request)
+        return _passthrough("GET", f"{cfg.registry_url}/v1/agents/{agent_id}")
+
+    @app.get("/v1/relay/inbox")
+    def relay_inbox(request: Request, peek: int = 0) -> JSONResponse:
+        """Forward the calling agent's bus inbox poll (Bearer passthrough)."""
+        agent_id = _bearer_own_org_agent_id(broker, request)
+        return _passthrough(
+            "GET",
+            f"{cfg.bus_url}/v1/inbox/{agent_id}",
+            headers=_auth_headers(request),
+            params={"peek": "1"} if peek else None,
+        )
+
+    @app.get("/v1/relay/bus/keys/current")
+    def relay_group_key(request: Request) -> JSONResponse:
+        _bearer_own_org_agent_id(broker, request)
+        return _passthrough(
+            "GET",
+            f"{cfg.bus_url}/v1/keys/current",
+            headers=_auth_headers(request),
+        )
+
+    @app.post("/v1/relay/state/{key}/save")
+    def relay_state_save(request: Request, key: str, body: dict) -> JSONResponse:
+        _bearer_own_org_agent_id(broker, request)
+        return _passthrough(
+            "POST",
+            f"{cfg.state_url}/v1/state/{key}/save",
+            headers=_auth_headers(request),
+            json_body=body,
+        )
+
+    @app.get("/v1/relay/state/{key}/load")
+    def relay_state_load(request: Request, key: str) -> JSONResponse:
+        _bearer_own_org_agent_id(broker, request)
+        return _passthrough(
+            "GET",
+            f"{cfg.state_url}/v1/state/{key}/load",
+            headers=_auth_headers(request),
+        )
+
+    @app.post("/v1/relay/llm/{path:path}")
+    async def relay_llm(request: Request, path: str) -> JSONResponse:
+        """Forward LLM gateway calls for sandboxed agents (org key checked)."""
+        if not cfg.llm_url:
+            raise HTTPException(status_code=503, detail="no LLM gateway configured")
+        if cfg.llm_api_key:
+            auth = request.headers.get("Authorization", "")
+            if not auth.startswith("Bearer ") or not constant_time_equals(
+                auth.removeprefix("Bearer ").strip(), cfg.llm_api_key
+            ):
+                raise HTTPException(status_code=401, detail="invalid LLM relay key")
+        try:
+            body = await request.body()
+        except Exception as exc:  # noqa: BLE001 — transport-level failure
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            resp = broker.http.post(
+                f"{cfg.llm_url.rstrip('/')}/{path}",
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    **({"Authorization": f"Bearer {cfg.llm_api_key}"} if cfg.llm_api_key else {}),
+                },
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"LLM gateway unreachable: {exc}"
+            ) from exc
+        try:
+            content = resp.json()
+        except ValueError:
+            content = {"detail": resp.text}
+        return JSONResponse(status_code=resp.status_code, content=content)
+
+    # ------------------------------------------------------------ control plane
+
+    @app.post("/v1/control/grant")
+    async def control_grant(request: Request) -> dict:
+        """Store an inbound session grant forwarded by the own-org airlock."""
+        raw = await request.body()
+        _verify_own_airlock(broker, request, raw)
+        try:
+            body = json.loads(raw)
+            grant = SessionGrant.model_validate(body.get("message"))
+        except (ValueError, AttributeError) as exc:
+            raise HTTPException(status_code=400, detail=f"malformed grant: {exc}") from exc
+        try:
+            return broker.receive_control_grant(grant)
+        except BrokerError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/control/receipt")
+    async def control_receipt(request: Request) -> dict:
+        """Record a helper broker's read receipt forwarded by the own-org airlock."""
+        raw = await request.body()
+        _verify_own_airlock(broker, request, raw)
+        try:
+            body = json.loads(raw)
+            receipt = ReadReceipt.model_validate(body.get("message"))
+        except (ValueError, AttributeError) as exc:
+            raise HTTPException(status_code=400, detail=f"malformed receipt: {exc}") from exc
+        try:
+            return broker.receive_control_receipt(receipt)
+        except BrokerError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------ agent surface
+
     @app.post("/v1/call")
     def call_tool(request: Request, call: ToolCall) -> ToolResult:
-        agent_id = _bearer_agent_id(broker, request)
+        agent_id = _bearer_own_org_agent_id(broker, request)
         with tracer.start_as_current_span("broker.call") as span:
             span.set_attribute("broker.tool", call.tool)
             span.set_attribute("broker.session", call.session_id or "")
@@ -140,7 +420,7 @@ def create_app(config: BrokerConfig | None = None) -> FastAPI:
         egress policy, redacts proprietary fields, seals the payload, and signs
         the envelope with the broker key before relaying it to the bus.
         """
-        agent_id = _bearer_agent_id(broker, request)
+        agent_id = _bearer_own_org_agent_id(broker, request)
         with tracer.start_as_current_span("broker.bus_publish") as span:
             span.set_attribute("broker.msg_type", publish.msg_type)
             span.set_attribute("broker.to_agent", publish.to_agent)
@@ -158,10 +438,22 @@ def create_app(config: BrokerConfig | None = None) -> FastAPI:
     def create_task_session(
         task_id: str, request: Request, body: TaskSessionRequest
     ) -> TaskSessionResponse:
-        agent_id = _bearer_agent_id(broker, request)
+        agent_id = _bearer_own_org_agent_id(broker, request)
         if body.task_id != task_id:
             raise HTTPException(status_code=400, detail="task_id does not match path")
         return broker.create_task_session(agent_id, body)
+
+    @app.post("/v1/tasks/{task_id}/grants")
+    def issue_grants(
+        task_id: str, request: Request, body: SessionGrantRequest
+    ) -> dict:
+        """Owner-only: authorise helper organisations to read under a session."""
+        agent_id = _bearer_own_org_agent_id(broker, request)
+        try:
+            grants = broker.issue_grants(agent_id, task_id, body)
+        except BrokerError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"grants": grants}
 
     @app.get("/v1/intents")
     def list_intents(status: str | None = None) -> dict:

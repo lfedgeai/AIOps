@@ -36,7 +36,9 @@ AIRLOCK_URL = _env("AIRLOCK_URL", "http://127.0.0.1:8082")
 BUYER_URL = _env(
     "BUYER_URL", _env("DIAGNOSTICS_URL", "http://127.0.0.1:8090")
 )
-EDGE_URL = _env("LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL", _env("CORE_SYSTEMS_URL", "http://127.0.0.1:8096"))
+# the buyer org's edge (order book); the vendor-apac org's edge (injection data)
+EDGE_URL = _env("LOGISTICS_PARTICIPANTS_CORE_SYSTEMS_URL", _env("CORE_SYSTEMS_URL", "http://127.0.0.1:8111"))
+VENDOR_APAC_EDGE_URL = _env("VENDOR_APAC_CORE_URL", "http://127.0.0.1:8133")
 
 AIRLOCK_TOKEN = _env("AIRLOCK_TOKEN", "airlock-demo-token")
 INTERNAL_TOKEN = _env("INTERNAL_API_TOKEN", "demo-internal")
@@ -201,10 +203,11 @@ def test_all_services_healthy() -> None:
     _require_stack()
     entry = {
         "mesh-registry": (REGISTRY_URL, "/healthz"),
-        "airlock": (AIRLOCK_URL, "/healthz"),
-        "mesh-hitl": (HITL_URL, "/healthz"),
-        "broker": (BROKER_URL, "/healthz"),
-        "logistics-participants-core-systems": (EDGE_URL, "/healthz"),
+        "airlock-buyer": (AIRLOCK_URL, "/healthz"),
+        "hitl-buyer": (HITL_URL, "/healthz"),
+        "broker-buyer": (BROKER_URL, "/healthz"),
+        "core-buyer": (EDGE_URL, "/healthz"),
+        "core-vendor-apac": (VENDOR_APAC_EDGE_URL, "/healthz"),
         "buyer-agent": (BUYER_URL, "/healthz"),
     }
     for name, (url, path) in entry.items():
@@ -223,7 +226,6 @@ def test_all_services_healthy() -> None:
         "vendor-us": (_env("VENDOR_US_URL", "http://127.0.0.1:8097"), "/healthz"),
         "carrier-sea": (_env("CARRIER_SEA_URL", "http://127.0.0.1:8092"), "/healthz"),
         "carrier-alt": (_env("CARRIER_ALT_URL", "http://127.0.0.1:8094"), "/healthz"),
-        "mcp-tools": (_env("MCP_TOOLS_URL", "http://127.0.0.1:8095"), "/healthz"),
         "stub-llm": (_env("STUB_LLM_URL", "http://127.0.0.1:8099"), "/healthz"),
         "litellm": (_env("SUPERBP_LLM_URL", "http://127.0.0.1:4000"), "/health/liveliness"),
     }
@@ -241,13 +243,18 @@ def test_registry_has_logistics_roles() -> None:
     registry = MeshRegistryClient(REGISTRY_URL)
     deadline = time.monotonic() + 30.0
     stats = registry.stats()
-    while stats.get("active", 0) < 6 and time.monotonic() < deadline:
+    # 6 agents + 6 org airlocks + 6 org brokers
+    while stats.get("active", 0) < 18 and time.monotonic() < deadline:
         time.sleep(1.0)
         stats = registry.stats()
-    assert stats.get("active", 0) >= 6, f"expected >= 6 active agents, stats: {stats}"
+    assert stats.get("active", 0) >= 18, (
+        f"expected >= 18 active identities (agents + airlocks + brokers), stats: {stats}"
+    )
     agents = registry.list_agents(status="active")
     roles = {a.role for a in agents}
-    assert {"buyer", "vendor", "carrier"} <= roles, f"roles onboarded: {roles}"
+    assert {"buyer", "vendor", "carrier", "airlock", "broker"} <= roles, (
+        f"roles onboarded: {roles}"
+    )
     orgs = {a.name: a.org for a in agents}
     assert orgs.get("buyer-agent") == "buyer-org", orgs
     assert orgs.get("vendor-apac") == "vendor-apac-org", orgs
@@ -255,6 +262,19 @@ def test_registry_has_logistics_roles() -> None:
     assert orgs.get("vendor-us") == "vendor-us-org", orgs
     assert orgs.get("carrier-sea") == "carrier-sea-org", orgs
     assert orgs.get("carrier-alt") == "carrier-alt-org", orgs
+    # one airlock + one broker per organisation
+    for org in (
+        "buyer-org",
+        "vendor-eu-org",
+        "vendor-apac-org",
+        "vendor-us-org",
+        "carrier-alt-org",
+        "carrier-sea-org",
+    ):
+        airlocks = registry.list_agents(role="airlock", org=org)
+        brokers = registry.list_agents(role="broker", org=org)
+        assert len(airlocks) == 1, f"org {org}: expected 1 airlock, got {len(airlocks)}"
+        assert len(brokers) == 1, f"org {org}: expected 1 broker, got {len(brokers)}"
     for capability in ("vendor-rfq", "carrier-rfq", "procurement"):
         found = registry.list_agents(capability=capability)
         assert found, f"no active agent discovered for capability '{capability}'"

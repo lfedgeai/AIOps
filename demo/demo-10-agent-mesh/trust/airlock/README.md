@@ -1,4 +1,4 @@
-# trust/airlock — PTC Airlock (port 8082)
+# trust/airlock — PTC Airlock (one per organisation)
 
 The **PTC receiver** of the trust plane: every inbound message from outside the
 mesh (e.g. a procurement manager's sourcing request) passes through the 9-gate
@@ -6,9 +6,19 @@ pipeline before it reaches the buyer agent. Implements the
 Sandbox→Airlock→Broker "Trust Bricks" pattern from the SuperAI SuperBlueprint
 (§5.1).
 
+**Federated deployment**: one airlock per organisation (`AIRLOCK_ORG`). Besides
+the human ingress (buyer org only, `AIRLOCK_UPSTREAM_URL`), every airlock is
+the organisation's **cross-org control relay**: it relays signed session grants
+and read receipts between organisations (`POST /v1/control/relay` from the
+local broker, signed hop to the peer org's airlock, service-profile gates,
+signed forward to the local broker). This is the ONLY cross-org path in the
+mesh — brokers never dial brokers or foreign airlocks, and in podman mode they
+cannot (no shared network; `demo/verify_topology.sh` proves it).
+
 The airlock is also the **only ingress the buyer trusts**. It signs the
 exact JSON body forwarded to `/chat`; the buyer verifies the signature and
-freshness against the airlock's registered public key. A direct unsigned `POST
+freshness against the airlock's registered public key **and that the issuer is
+its own organisation's airlock**. A direct unsigned `POST
 /chat` is rejected, so the gates cannot be skipped by reaching the agent port.
 
 ## The 9 gates (in order)

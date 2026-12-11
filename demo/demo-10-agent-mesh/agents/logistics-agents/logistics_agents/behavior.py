@@ -1,14 +1,19 @@
 """Role behaviors: vendor/carrier quote handling and the buyer task flow.
 
-Vendors and carriers answer RFQs with a broker-mediated external read and
-reply p2p with structured findings plus the broker's signed PTC envelope. The
-buyer runs the full collaboration protocol: task session → discovery →
-RFQ → deterministic order → broker-gated write → HITL approval → verification →
-broadcast.
+Vendors and carriers answer RFQs with a broker-mediated read of their OWN
+organisation's system under a federated session grant, then reply p2p with
+structured findings plus their own signed PTC envelope. The buyer runs the
+full collaboration protocol: task session → discovery → session grants →
+RFQ → deterministic order → broker-gated write → HITL approval → verification
+→ broadcast.
 
-All external reads use the broker-issued task session token. That taints the
-task session in the broker, so the buyer's irreversible order is held for
-human approval even if it omits the PTC envelopes.
+The session token never leaves the owner's organisation: cross-org helpers
+reference the session by id and their own broker verifies the owner broker's
+signed grant. The helper broker returns a signed read receipt to the owner
+broker (through the airlocks), and it is that receipt — not any sender-asserted
+label — that taints the task session when data crossed an organisation
+boundary. The buyer's irreversible order is therefore held for human approval
+even if it omits the PTC envelopes.
 """
 
 from __future__ import annotations
@@ -72,13 +77,17 @@ def _own_envelope(rt: AgentRuntime, source: str) -> PTCEnvelope:
 def vendor_quote_reply(
     rt: AgentRuntime, broker: BrokerClient, payload: dict[str, Any], vendor_id: str
 ) -> dict:
-    """Vendor helper: read the vendor quote through the broker."""
+    """Vendor helper: read the vendor quote through the broker.
+
+    The RFQ references the task session by id; the helper's own org broker
+    holds the session grant delivered by the task owner and executes the read
+    against this organisation's system."""
     task_id = str(payload.get("task_id") or "unknown")
     if not payload.get("sku"):
         return _failed_reply(task_id, "rfq.request missing sku")
     try:
         result = broker.call(
-            session_id=f"vendor:{task_id}",
+            session_id=payload.get("session_id") or f"vendor:{task_id}",
             session_token=payload.get("session_token"),
             tool="get_vendor_quotes",
             args={
@@ -104,13 +113,13 @@ def vendor_quote_reply(
 def carrier_quote_reply(
     rt: AgentRuntime, broker: BrokerClient, payload: dict[str, Any], carrier_id: str
 ) -> dict:
-    """Carrier helper: read the carrier quote through the broker."""
+    """Carrier helper: read the carrier quote through the broker (session grant)."""
     task_id = str(payload.get("task_id") or "unknown")
     if not payload.get("destination"):
         return _failed_reply(task_id, "route.request missing destination")
     try:
         result = broker.call(
-            session_id=f"carrier:{task_id}",
+            session_id=payload.get("session_id") or f"carrier:{task_id}",
             session_token=payload.get("session_token"),
             tool="get_carrier_quotes",
             args={
@@ -162,10 +171,14 @@ def handle_route(rt: AgentRuntime, message, payload: dict[str, Any]) -> None:
 
 
 def _save_task_state(rt: AgentRuntime, task: dict, best_effort: bool = True) -> None:
-    """Persist the task record to mesh-state (degrade gracefully on errors)."""
+    """Persist the task record to mesh-state (degrade gracefully on errors).
+
+    Sandboxed agents reach mesh-state through the org broker's relay."""
     if not rt.token:
         return
-    client = StateClient(rt.config.state_url, token=rt.token)
+    client = StateClient(
+        rt.config.state_url, token=rt.token, relay_url=rt.config.broker_url
+    )
     try:
         client.save(
             f"task:{task['task_id']}",
@@ -187,7 +200,9 @@ def _save_task_state(rt: AgentRuntime, task: dict, best_effort: bool = True) -> 
         )
 
 
-def _discover(rt: AgentRuntime, capability: str) -> list[str]:
+def _discover(rt: AgentRuntime, capability: str) -> list:
+    """Discover active peers by capability (records, not just ids: the buyer
+    needs each helper's organisation to request session grants)."""
     try:
         agents = [
             a
@@ -197,7 +212,7 @@ def _discover(rt: AgentRuntime, capability: str) -> list[str]:
     except TRANSPORT_ERRORS as exc:
         logger.warning("%s: discovery failed for %s: %s", rt.config.name, capability, exc)
         return []
-    return [a.agent_id for a in agents]
+    return agents
 
 
 def peer_payloads(
@@ -314,7 +329,37 @@ def _process_task_inner(rt: AgentRuntime, task: dict) -> None:
         )
         return
 
-    # 3. send RFQ / route requests (p2p-sealed) with the task session token
+    # 2b. federated cross-org reads: the owner broker signs one session grant
+    #     per helper organisation and delivers it through the airlock control
+    #     relay. Helpers then read their OWN organisation's system under the
+    #     grant and return signed read receipts; the session token never
+    #     crosses an organisation boundary.
+    own_org = rt.config.org
+    vendor_orgs = sorted({a.org for a in vendors if a.org and a.org != own_org})
+    carrier_orgs = sorted({a.org for a in carriers if a.org and a.org != own_org})
+    undelivered: list[dict] = []
+    if vendor_orgs:
+        undelivered += [
+            g for g in broker.issue_grants(task_id, vendor_orgs, ["get_vendor_quotes"])
+            if not g.get("delivered")
+        ]
+    if carrier_orgs:
+        undelivered += [
+            g
+            for g in broker.issue_grants(task_id, carrier_orgs, ["get_carrier_quotes"])
+            if not g.get("delivered")
+        ]
+    for entry in undelivered:
+        logger.warning(
+            "task %s: session grant for org %s was not delivered (%s); "
+            "its helpers cannot read",
+            task_id,
+            entry.get("org"),
+            entry.get("detail"),
+        )
+
+    # 3. send RFQ / route requests (p2p-sealed) referencing the task session;
+    #    helpers present the session id, never the session token
     deadline = time.time() + rt.config.quote_timeout_seconds
     common = {
         "task_id": task_id,
@@ -325,18 +370,22 @@ def _process_task_inner(rt: AgentRuntime, task: dict) -> None:
         "budget_usd": task.get("budget_usd"),
         "incoterm": task.get("incoterm"),
         "deadline_ts": deadline,
-        "session_token": task.get("session_token"),
+        "session_id": session.get("session_id"),
     }
-    for vendor_id in vendors:
-        rt.send_rfq(vendor_id, {**common, "origin": "APAC"})
-    for carrier_id in carriers:
-        rt.send_route_request(carrier_id, {**common, "origin": "APAC"})
+    for vendor in vendors:
+        rt.send_rfq(vendor.agent_id, {**common, "origin": "APAC"})
+    for carrier in carriers:
+        rt.send_route_request(carrier.agent_id, {**common, "origin": "APAC"})
 
     # 4. collect quotes; tolerate a missing peer as long as one of each replies
-    expected = set(vendors) | set(carriers)
+    expected = {a.agent_id for a in vendors} | {a.agent_id for a in carriers}
     results = rt.wait_for_quotes(task_id, expected, rt.config.quote_timeout_seconds)
-    vendor_payloads = peer_payloads(results, set(vendors), "vendor")
-    carrier_payloads = peer_payloads(results, set(carriers), "carrier")
+    vendor_payloads = peer_payloads(
+        results, {a.agent_id for a in vendors}, "vendor"
+    )
+    carrier_payloads = peer_payloads(
+        results, {a.agent_id for a in carriers}, "carrier"
+    )
     if not vendor_payloads or not carrier_payloads:
         _fail_task(
             rt,

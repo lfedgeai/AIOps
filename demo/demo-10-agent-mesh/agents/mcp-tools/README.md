@@ -1,8 +1,15 @@
-# agents/mcp-tools — MCP server for the logistics toolset
+# agents/mcp-tools — MCP server for the logistics toolset (one per organisation)
 
 A minimal MCP (Model Context Protocol) JSON-RPC 2.0 server over HTTP. Only the
-broker calls it. It is the boundary between policy (broker) and execution (logistics
-edge).
+org's broker calls it. It is the boundary between policy (broker) and execution
+(logistics edge).
+
+**Federated deployment**: one server per organisation with an org **toolset**
+(`MCP_TOOLSET`): `vendor` serves `get_vendor_quotes`, `carrier` serves
+`get_carrier_quotes`, `buyer` serves the order tools; `full` (default) serves
+everything for tests and single-edge mode. Foreign tools are rejected with
+`-32602`. Each org's server holds its own service token
+(`MCP_TOOLS_TOKEN`, e.g. `demo-mcp-vendor-eu`) and its own edge token.
 
 ## Protocol
 

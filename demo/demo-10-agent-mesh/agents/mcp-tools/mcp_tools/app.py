@@ -53,6 +53,7 @@ class McpConfig:
     client: httpx.Client | None = field(default=None, repr=False, compare=False)
     service_token: str = ""
     edge_service_token: str = ""
+    toolset: str = "full"
 
     @classmethod
     def from_env(cls) -> McpConfig:
@@ -65,6 +66,7 @@ class McpConfig:
             registry_url=env_str("MESH_REGISTRY_URL", urls["registry"]),
             service_token=env_str("MCP_TOOLS_TOKEN", ""),
             edge_service_token=env_str("CORE_SYSTEMS_TOKEN", ""),
+            toolset=env_str("MCP_TOOLSET", "full"),
         )
 
 
@@ -162,6 +164,30 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
+
+# Per-organisation toolsets (federated deployment: one mcp-tools per org).
+# "full" is the original combined set (tests, single-edge mode). An org's MCP
+# server only advertises and executes the tools its organisation is the system
+# of record for — the buyer's server cannot read vendor quotes, a vendor's
+# server cannot place orders.
+TOOLSETS: dict[str, frozenset[str]] = {
+    "full": frozenset(TOOL_NAMES),
+    "buyer": frozenset(
+        {"place_order", "get_order", "get_port_status", "search_trade_knowledge", "mesh_status"}
+    ),
+    "vendor": frozenset({"get_vendor_quotes", "mesh_status"}),
+    "carrier": frozenset({"get_carrier_quotes", "mesh_status"}),
+}
+
+
+def toolset_names(toolset: str) -> frozenset[str]:
+    """Resolve a toolset name to its tool names; unknown names fail closed."""
+    try:
+        return TOOLSETS[toolset]
+    except KeyError as exc:
+        raise ValueError(
+            f"unknown MCP_TOOLSET {toolset!r}; expected one of {sorted(TOOLSETS)}"
+        ) from exc
 
 REQUIRED_ARGS: dict[str, list[tuple[str, type | tuple[type, ...]]]] = {
     "get_vendor_quotes": [("vendor_id", str), ("sku", str), ("quantity", int)],
@@ -300,6 +326,8 @@ def _get_with_params(
 def create_app(config: McpConfig | None = None) -> FastAPI:
     """Build the MCP server app (module-level `app` uses environment config)."""
     cfg = config or McpConfig.from_env()
+    allowed_tools = toolset_names(cfg.toolset)
+    advertised = [t for t in TOOLS if t["name"] in allowed_tools]
 
     owns_client = cfg.client is None
     client = cfg.client or httpx.Client(timeout=cfg.timeout)
@@ -336,7 +364,7 @@ def create_app(config: McpConfig | None = None) -> FastAPI:
 
     @app.get("/healthz")
     def healthz() -> dict:
-        return {"status": "ok", "service": SERVICE_NAME}
+        return {"status": "ok", "service": SERVICE_NAME, "toolset": cfg.toolset}
 
     @app.post("/mcp")
     async def mcp(
@@ -375,12 +403,16 @@ def create_app(config: McpConfig | None = None) -> FastAPI:
                 },
             )
         if method == "tools/list":
-            return rpc_result(req_id, {"tools": TOOLS})
+            return rpc_result(req_id, {"tools": advertised})
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments") or {}
-            if name not in TOOL_NAMES:
-                return rpc_error(req_id, -32602, f"unknown tool: {name}")
+            if name not in allowed_tools:
+                return rpc_error(
+                    req_id,
+                    -32602,
+                    f"unknown tool for toolset {cfg.toolset!r}: {name}",
+                )
             try:
                 validate_arguments(name, arguments)
                 payload = executors[name](arguments)

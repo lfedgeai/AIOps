@@ -34,14 +34,19 @@ from superbp_common.crypto import (
     generate_keypair,
     sign_bytes,
     sign_ptc,
+    verify_bytes,
+    verify_control,
 )
 from superbp_common.mesh_client import MeshError, MeshRegistryClient
 from superbp_common.schemas import (
     AirlockChatRequest,
+    ControlRelayRequest,
     OnboardRequest,
     ProvenanceEntry,
     PTCEnvelope,
+    ReadReceipt,
     SenderClass,
+    SessionGrant,
     utcnow,
 )
 from superbp_common.telemetry import setup_telemetry
@@ -77,9 +82,13 @@ GATE_ORDER = [
 ]
 
 DEFAULT_TOKEN = "airlock-demo-token"
+DEFAULT_CONTROL_TOKEN = "control-demo-token"
 FRESHNESS_WINDOW_SECONDS = 300.0
 DEDUP_LRU_SIZE = 1024
 VALID_SENDER_CLASSES = {c.value for c in SenderClass}
+BROKER_ROLE = "broker"
+AIRLOCK_ROLE = "airlock"
+CONTROL_KINDS = ("grant", "receipt")
 # Classes considered inside the trust boundary (untainted, trusted).
 TRUSTED_CLASSES = {
     SenderClass.human.value,
@@ -117,6 +126,20 @@ def parse_trust_map(raw: str) -> dict[str, str]:
     return mapping
 
 
+def parse_control_peers(raw: str) -> dict[str, str]:
+    """Parse ``org=url[,org=url]`` into an org -> airlock control-URL map."""
+    peers: dict[str, str] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        org, url = part.split("=", 1)
+        org, url = org.strip(), url.strip()
+        if org and url:
+            peers[org] = url
+    return peers
+
+
 def _parse_ts(raw: str) -> datetime | None:
     """Parse an RFC 3339 timestamp; naive values are assumed UTC."""
     try:
@@ -142,10 +165,15 @@ class AirlockConfig:
     registry_url: str = "http://127.0.0.1:8100"
     enrollment_secret: str | None = None
     name: str = "airlock"
+    org: str = ""
+    broker_url: str = ""
+    control_token: str = DEFAULT_CONTROL_TOKEN
+    control_peers: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> AirlockConfig:
         settings = load_service_settings(SERVICE_NAME, 8082)
+        org = env_str("AIRLOCK_ORG", "")
         return cls(
             token=env_str("AIRLOCK_TOKEN", DEFAULT_TOKEN),
             upstream_url=env_str("AIRLOCK_UPSTREAM_URL", "http://127.0.0.1:8090"),
@@ -155,7 +183,11 @@ class AirlockConfig:
             data_dir=settings.data_dir,
             registry_url=env_str("MESH_REGISTRY_URL", "http://127.0.0.1:8100"),
             enrollment_secret=env_str("ENROLLMENT_SECRET", "") or None,
-            name=env_str("AGENT_NAME", "airlock"),
+            name=env_str("AGENT_NAME", f"airlock-{org}" if org else "airlock"),
+            org=org,
+            broker_url=env_str("AIRLOCK_BROKER_URL", ""),
+            control_token=env_str("AIRLOCK_CONTROL_TOKEN", DEFAULT_CONTROL_TOKEN),
+            control_peers=parse_control_peers(env_str("AIRLOCK_CONTROL_PEERS", "")),
         )
 
 
@@ -168,6 +200,7 @@ class AirlockCore:
         self._seen_ids: OrderedDict[str, None] = OrderedDict()
         self._drops: dict[str, int] = {gate: 0 for gate in GATE_ORDER}
         self._forwarded = 0
+        self._control_stats: dict[str, int] = {}
         self._client = httpx.Client(timeout=config.upstream_timeout)
         self._identity_path = Path(config.data_dir) / "keys" / "airlock.json"
         self.agent_id: str | None = None
@@ -241,6 +274,8 @@ class AirlockCore:
                     role="airlock",
                     capabilities=["ptc-airlock"],
                     public_key=self.public_key,
+                    owner=self.config.org or "mesh",
+                    org=self.config.org,
                     enrollment_secret=self.config.enrollment_secret,
                 )
             )
@@ -309,11 +344,242 @@ class AirlockCore:
                 "screen_enabled": self.config.screen_enabled,
                 "trust_map_strict": self.config.strict,
                 "issuer": self.agent_id,
+                "org": self.config.org,
                 "onboarded": bool(self.agent_id and self.mesh_token),
+                "control": dict(self._control_stats),
             }
 
     def close(self) -> None:
         self._client.close()
+
+    # ------------------------------------------------------------ control plane
+
+    def _record(self, name: str, delta: int = 1) -> None:
+        with self._lock:
+            self._control_stats[name] = self._control_stats.get(name, 0) + delta
+
+    def _peer_airlock_key(self, issuer: str | None) -> str | None:
+        """Resolve the relay peer's key; only active airlocks are accepted."""
+        if not issuer or self.registry is None:
+            return None
+        try:
+            record = self.registry.get_agent(issuer)
+        except (MeshError, httpx.HTTPError):
+            return None
+        if record is None or record.status.value != "active":
+            return None
+        if record.role != AIRLOCK_ROLE:
+            return None
+        return record.public_key
+
+    def _origin_broker(self, broker_id: str | None) -> tuple[str | None, str]:
+        """Resolve an origin broker's (public_key, org); active brokers only."""
+        if not broker_id or self.registry is None:
+            return None, ""
+        try:
+            record = self.registry.get_agent(broker_id)
+        except (MeshError, httpx.HTTPError):
+            return None, ""
+        if record is None or record.status.value != "active":
+            return None, ""
+        if record.role != BROKER_ROLE:
+            return None, ""
+        return record.public_key, record.org or ""
+
+    def relay_control(
+        self, token: str | None, raw_body: bytes
+    ) -> JSONResponse:
+        """Local-broker ingress: relay one control message to a peer org's airlock.
+
+        The local broker authenticates with the org-internal control token; the
+        relay hop to the peer airlock is signed with THIS airlock's key. This
+        is the only cross-organisation egress path — brokers never dial
+        brokers or foreign airlocks directly.
+        """
+        if not token or not constant_time_equals(token, self.config.control_token):
+            return JSONResponse(status_code=403, content={"detail": "invalid control token"})
+        if not self.config.control_peers:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "no control peers configured"},
+            )
+        try:
+            req = ControlRelayRequest.model_validate(json.loads(raw_body.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            return JSONResponse(status_code=400, content={"detail": "malformed relay request"})
+        if req.kind not in CONTROL_KINDS:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": f"kind must be one of {CONTROL_KINDS}"},
+            )
+        peer_url = self.config.control_peers.get(req.destination_org)
+        if not peer_url:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"no control peer for org {req.destination_org}"},
+            )
+        body = canonical_json(req.model_dump())
+        ts = utcnow()
+        headers = {
+            "Content-Type": "application/json",
+            "X-Relay-Signature": sign_bytes(self.private_key, body),
+            "X-Relay-Ts": ts,
+            "X-Relay-Issuer": self.agent_id or "svc:airlock",
+        }
+        try:
+            resp = self._client.post(
+                f"{peer_url.rstrip('/')}/v1/control/{req.kind}",
+                content=body,
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            self._record("relay_failed")
+            return JSONResponse(
+                status_code=502,
+                content={"detail": f"peer airlock unreachable: {exc}"},
+            )
+        self._record("relayed")
+        try:
+            content = resp.json()
+        except ValueError:
+            content = {"detail": resp.text}
+        return JSONResponse(status_code=resp.status_code, content=content)
+
+    def handle_control(
+        self,
+        relay_signature: str | None,
+        relay_ts: str | None,
+        relay_issuer: str | None,
+        raw_body: bytes,
+        kind: str,
+    ) -> JSONResponse:
+        """The 9-gate service profile for inbound cross-org control messages.
+
+        A peer organisation's airlock relays a signed SessionGrant or
+        ReadReceipt addressed to THIS organisation. The gates run in the same
+        order as the human profile; failures drop the message with the gate's
+        drop reason. Accepted messages are signed and forwarded to the local
+        broker, which is the only other component on this path.
+        """
+        self._record("received")
+
+        # Gate 1 — transport auth: the relay hop is signed by an active airlock.
+        if not relay_signature or not relay_ts or not relay_issuer:
+            return self._drop(GATE_AUTH, "missing relay signature")
+        peer_key = self._peer_airlock_key(relay_issuer)
+        if peer_key is None or not verify_bytes(peer_key, relay_signature, raw_body):
+            return self._drop(GATE_AUTH, "authenticity_failed")
+
+        # Gate 2 — identity / audience: the message is addressed to this org.
+        try:
+            req = ControlRelayRequest.model_validate(json.loads(raw_body.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            return self._drop(GATE_SCHEMA, "malformed")
+        if kind not in CONTROL_KINDS or req.kind != kind:
+            return self._drop(GATE_IDENTITY, "kind_mismatch")
+        message = req.message or {}
+        audience_org = message.get("audience_org" if kind == "grant" else "owner_org", "")
+        if audience_org != self.config.org:
+            return self._drop(GATE_IDENTITY, "not_addressed_here")
+
+        # Gate 3 — schema: the embedded control model must validate.
+        try:
+            model = (
+                SessionGrant.model_validate(message)
+                if kind == "grant"
+                else ReadReceipt.model_validate(message)
+            )
+        except ValueError:
+            return self._drop(GATE_SCHEMA, "malformed")
+
+        # Gate 4 — freshness: issued within the window and not expired.
+        issued = _parse_ts(model.issued_at)
+        now = datetime.now(UTC)
+        if issued is None or abs((now - issued).total_seconds()) > FRESHNESS_WINDOW_SECONDS:
+            return self._drop(GATE_FRESHNESS, "expired")
+        expires = _parse_ts(getattr(model, "expires_at", "") or "")
+        if expires is not None and expires < now:
+            return self._drop(GATE_FRESHNESS, "expired")
+
+        # Gate 5 — trust map: the embedded signature must verify against the
+        # ORIGIN BROKER's registered key, and the org claims must match the
+        # registry (the registry is the organisation authority).
+        origin_id = (
+            model.owner_broker_id
+            if isinstance(model, SessionGrant)
+            else model.caller_broker_id
+        )
+        origin_key, origin_org = self._origin_broker(origin_id)
+        claimed_org = (
+            model.owner_org
+            if isinstance(model, SessionGrant)
+            else model.caller_org
+        )
+        if origin_key is None or not verify_control(origin_key, model):
+            return self._drop(GATE_TRUST_MAP, "unverified_origin_broker")
+        if not origin_org or origin_org != claimed_org:
+            return self._drop(GATE_TRUST_MAP, "org_mismatch")
+
+        # Gate 6 — dedup by control-model id (silent drop).
+        control_id = model.grant_id if isinstance(model, SessionGrant) else model.receipt_id
+        if self._is_duplicate(f"control:{control_id}"):
+            return self._drop(GATE_DEDUP, "silent")
+
+        # Gate 7 — injection screen: structured control data carries no free
+        # text; the screen is a no-op for the service profile (documented).
+
+        # Gate 8 — stamp provenance.
+        self._record(f"{kind}_accepted")
+
+        # Gate 9 — emit: sign the forwarded body and hand it to the local broker.
+        return self._emit_control(kind, model)
+
+    def _emit_control(self, kind: str, model: SessionGrant | ReadReceipt) -> JSONResponse:
+        if not self.config.broker_url:
+            self._record("emit_failed")
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "no local broker configured for control forwarding"},
+            )
+        body = canonical_json({"kind": kind, "message": model.model_dump()})
+        ts = utcnow()
+        headers = {
+            "Content-Type": "application/json",
+            "X-Airlock-Signature": sign_bytes(self.private_key, body),
+            "X-Airlock-Ts": ts,
+            "X-Airlock-Issuer": self.agent_id or "svc:airlock",
+            "X-Control-Token": self.config.control_token,
+        }
+        try:
+            resp = self._client.post(
+                f"{self.config.broker_url.rstrip('/')}/v1/control/{kind}",
+                content=body,
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("control forward failed: %s", exc)
+            self._record("emit_failed")
+            with self._lock:
+                self._drops[GATE_EMIT] += 1
+            return JSONResponse(
+                status_code=502,
+                content={"detail": f"local broker unreachable: {exc}"},
+            )
+        if resp.status_code >= 400:
+            self._record("emit_failed")
+            with self._lock:
+                self._drops[GATE_EMIT] += 1
+            try:
+                content = resp.json()
+            except ValueError:
+                content = {"detail": resp.text}
+            return JSONResponse(status_code=resp.status_code, content=content)
+        self._record(f"{kind}_forwarded")
+        try:
+            content = resp.json()
+        except ValueError:
+            content = {"detail": resp.text}
+        return JSONResponse(status_code=resp.status_code, content=content)
 
     # ------------------------------------------------------------ pipeline
 
@@ -471,6 +737,36 @@ def create_app(config: AirlockConfig | None = None) -> FastAPI:
             message_ts=request.headers.get("X-Message-Ts"),
             message_id=request.headers.get("X-Message-Id"),
             raw_body=await request.body(),
+        )
+
+    @app.post("/v1/control/relay")
+    async def control_relay(request: Request) -> JSONResponse:
+        """Local-broker egress: relay a control message to a peer org's airlock."""
+        return core.relay_control(
+            token=request.headers.get("X-Control-Token"),
+            raw_body=await request.body(),
+        )
+
+    @app.post("/v1/control/grant")
+    async def control_grant(request: Request) -> JSONResponse:
+        """Peer-airlock ingress: a session grant addressed to this organisation."""
+        return core.handle_control(
+            relay_signature=request.headers.get("X-Relay-Signature"),
+            relay_ts=request.headers.get("X-Relay-Ts"),
+            relay_issuer=request.headers.get("X-Relay-Issuer"),
+            raw_body=await request.body(),
+            kind="grant",
+        )
+
+    @app.post("/v1/control/receipt")
+    async def control_receipt(request: Request) -> JSONResponse:
+        """Peer-airlock ingress: a read receipt addressed to this organisation."""
+        return core.handle_control(
+            relay_signature=request.headers.get("X-Relay-Signature"),
+            relay_ts=request.headers.get("X-Relay-Ts"),
+            relay_issuer=request.headers.get("X-Relay-Issuer"),
+            raw_body=await request.body(),
+            kind="receipt",
         )
 
     return app

@@ -40,6 +40,7 @@ class EdgeConfig:
     data_dir: str = "./data"
     seed_on_start: bool = True
     service_token: str = ""
+    org_scope: str = ""
 
 
 def _from_env() -> EdgeConfig:
@@ -47,6 +48,7 @@ def _from_env() -> EdgeConfig:
         data_dir=load_service_settings(SERVICE_NAME, 8096).data_dir,
         seed_on_start=env_bool("SUPERBP_SEED", True),
         service_token=env_str("CORE_SYSTEMS_TOKEN", ""),
+        org_scope=env_str("EDGE_ORG", ""),
     )
 
 
@@ -67,7 +69,9 @@ def create_app(config: EdgeConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        store = EdgeStore(cfg.data_dir, cfg.seed_on_start)
+        store = EdgeStore(
+            cfg.data_dir, cfg.seed_on_start, org_scope=cfg.org_scope or None
+        )
         _app.state.store = store
         yield
 
@@ -102,6 +106,16 @@ def create_app(config: EdgeConfig | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ vendors
 
+    def _quotes_not_served_here() -> HTTPException:
+        """The buyer org's edge holds a supplier catalog, not live quotes."""
+        return HTTPException(
+            status_code=404,
+            detail=(
+                "vendor/carrier quotes are served by the participant "
+                "organisations' systems of record, not the buyer catalog"
+            ),
+        )
+
     @app.get("/vendors")
     def vendors() -> dict:
         return {"vendors": store().vendors()}
@@ -115,6 +129,8 @@ def create_app(config: EdgeConfig | None = None) -> FastAPI:
 
     @app.get("/vendors/{vendor_id}/quotes")
     def vendor_quote(vendor_id: str, sku: str = "ELEC-1000", quantity: int = 1) -> dict:
+        if cfg.org_scope == "buyer-org":
+            raise _quotes_not_served_here()
         quote = store().vendor_quote(vendor_id, sku, quantity)
         if quote is None:
             raise HTTPException(status_code=404, detail=f"unknown vendor: {vendor_id}")
@@ -140,6 +156,8 @@ def create_app(config: EdgeConfig | None = None) -> FastAPI:
         destination: str = "Rotterdam",
         quantity: int = 1,
     ) -> dict:
+        if cfg.org_scope == "buyer-org":
+            raise _quotes_not_served_here()
         quote = store().carrier_quote(carrier_id, origin, destination, quantity)
         if quote is None:
             raise HTTPException(status_code=404, detail=f"unknown carrier: {carrier_id}")
@@ -166,6 +184,14 @@ def create_app(config: EdgeConfig | None = None) -> FastAPI:
         x_service_token: str | None = Header(default=None),
     ) -> dict:
         _require_service(x_service_token)
+        if cfg.org_scope and cfg.org_scope != "buyer-org":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "orders are committed by the buyer organisation's system "
+                    f"of record, not {cfg.org_scope}"
+                ),
+            )
         try:
             return store().place_order(
                 vendor_id=body.vendor_id,

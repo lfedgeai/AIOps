@@ -43,6 +43,7 @@ def mcp_client(
     registry_url: str = REGISTRY_URL,
     service_token: str = "",
     edge_service_token: str = "",
+    toolset: str = "full",
 ) -> TestClient:
     return TestClient(
         create_app(
@@ -51,6 +52,7 @@ def mcp_client(
                 registry_url=registry_url,
                 service_token=service_token,
                 edge_service_token=edge_service_token,
+                toolset=toolset,
             )
         )
     )
@@ -278,4 +280,38 @@ def test_edge_unreachable():
 
 def test_healthz(edge_url):
     with mcp_client() as c:
-        assert c.get("/healthz").json() == {"status": "ok", "service": "mcp-tools"}
+        assert c.get("/healthz").json() == {
+            "status": "ok",
+            "service": "mcp-tools",
+            "toolset": "full",
+        }
+
+
+# ---------------------------------------------------------------- toolsets
+
+
+def test_vendor_toolset_hides_foreign_tools(edge_url):
+    """A vendor org's MCP server serves vendor reads only — no order writes."""
+    with mcp_client(toolset="vendor") as c:
+        tools = rpc(c, "tools/list").json()["result"]["tools"]
+        assert {t["name"] for t in tools} == {"get_vendor_quotes", "mesh_status"}
+        resp = call_tool(
+            c, "place_order", {"vendor_id": "VENDOR-EU", "carrier_id": "CARRIER-ALT"}
+        )
+        assert resp.json()["error"]["code"] == -32602
+        assert "toolset" in resp.json()["error"]["message"]
+
+
+def test_buyer_toolset_hides_vendor_reads(edge_url):
+    """The buyer org's MCP server cannot read vendor quotes."""
+    with mcp_client(toolset="buyer") as c:
+        tools = rpc(c, "tools/list").json()["result"]["tools"]
+        assert "get_vendor_quotes" not in {t["name"] for t in tools}
+        assert "place_order" in {t["name"] for t in tools}
+        resp = call_tool(c, "get_vendor_quotes", {"vendor_id": "VENDOR-EU"})
+        assert resp.json()["error"]["code"] == -32602
+
+
+def test_unknown_toolset_fails_closed(edge_url):
+    with pytest.raises(ValueError, match="unknown MCP_TOOLSET"):
+        mcp_client(toolset="does-not-exist")

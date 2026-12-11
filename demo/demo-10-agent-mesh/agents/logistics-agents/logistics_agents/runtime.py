@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from superbp_common.config import default_urls, env_str, load_service_settings
+from superbp_common.config import default_urls, env_int, env_str, load_service_settings
 from superbp_common.crypto import generate_keypair
 from superbp_common.llm import LLMClient
 from superbp_common.mesh_client import (
@@ -24,6 +24,7 @@ from superbp_common.mesh_client import (
     BusClient,
     MeshError,
     MeshRegistryClient,
+    RelayRegistryClient,
 )
 from superbp_common.schemas import OnboardRequest
 from superbp_common.storage import atomic_write_text
@@ -114,6 +115,12 @@ class AgentConfig:
             enrollment_secret=env_str("ENROLLMENT_SECRET", "") or None,
             internal_token=env_str("INTERNAL_API_TOKEN", ""),
             require_airlock_signature=_env_bool("AIRLOCK_REQUIRE_SIGNATURE", True),
+            # how long the buyer waits for a human decision before failing the
+            # task — generous by default: presenters read the intent arguments
+            # aloud before approving (guided demo step 4)
+            approval_timeout_seconds=float(
+                env_int("APPROVAL_TIMEOUT_SECONDS", 600)
+            ),
         )
 
 
@@ -214,7 +221,11 @@ class AgentRuntime:
 
     def __init__(self, config: AgentConfig):
         self.config = config
-        self.registry = MeshRegistryClient(config.registry_url)
+        # Sandboxed agents reach only their org airlock and org broker, so all
+        # registry traffic (onboarding, verification, discovery, heartbeats)
+        # goes through the broker's relay endpoints. The broker authenticates
+        # the caller and rejects foreign-org agents on every relay.
+        self.registry: MeshRegistryClient = RelayRegistryClient(config.broker_url)
         self.llm = LLMClient(config.llm_url, config.llm_model)
         self.tasks = TaskManager(config.data_dir)
         self.keys_path = Path(config.data_dir) / "keys" / f"{config.name}.json"
@@ -345,6 +356,8 @@ class AgentRuntime:
 
         self.agent_id = agent_id
         self.token = token
+        if hasattr(self.registry, "set_token"):
+            self.registry.set_token(token)
         self.bus = BusClient(
             self.config.bus_url,
             agent_id,
@@ -352,6 +365,9 @@ class AgentRuntime:
             self.private_key,
             registry=self.registry,
             egress_url=self.config.broker_url,
+            # sandboxed agents poll the bus and fetch group keys through the
+            # broker relay instead of dialling the bus directly
+            relay_url=self.config.broker_url,
         )
         self.group_key = self.bus.current_group_key()
         self._broker = BrokerClient(self.config.broker_url, token=token)
@@ -364,22 +380,34 @@ class AgentRuntime:
         return self._broker
 
     def airlock_public_key(self, issuer: str | None = None) -> str | None:
-        """Resolve the airlock's registered public key (cached 30 s)."""
+        """Resolve THIS organisation's airlock public key (cached 30 s).
+
+        With one airlock per organisation several airlocks are registered; the
+        buyer only accepts forwards from its own organisation's airlock (the
+        registry supplies role and org)."""
         now = time.monotonic()
         if self._airlock_key and self._airlock_key_expires > now:
             return self._airlock_key
         try:
             if issuer:
                 record = self.registry.get_agent(issuer)
-                if record is not None and record.status.value == "active":
+                if (
+                    record is not None
+                    and record.status.value == "active"
+                    and record.role == "airlock"
+                    and (not self.config.org or record.org == self.config.org)
+                ):
                     self._airlock_key = record.public_key
                     self._airlock_key_expires = now + 30.0
                     return self._airlock_key
             agents = self.registry.list_agents(
-                capability=self.config.airlock_capability
+                capability=self.config.airlock_capability,
+                role="airlock",
+                org=self.config.org or None,
             )
         except Exception:  # noqa: BLE001 — fail closed on any lookup error
             return None
+        agents = [a for a in agents if not self.config.org or a.org == self.config.org]
         if agents:
             self._airlock_key = agents[0].public_key
             self._airlock_key_expires = now + 30.0

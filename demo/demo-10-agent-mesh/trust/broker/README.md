@@ -1,9 +1,29 @@
-# trust/broker (port 8080)
+# trust/broker — GAL broker (one per organisation)
 
 The **GAL broker** — policy decision point (PDP), the only component allowed to
 execute tools, the only bus egress for A2A publishes, plus grant management,
 broker-owned task sessions, and the hash-chained audit log. Agents authenticate
 with their mesh token (verified against the registry, cached 30 s).
+
+**Federated deployment**: one broker per organisation (`BROKER_ORG`). It serves
+only its own org's agents (403 otherwise), decides only its own toolset
+(`BROKER_TOOLSET`: `buyer`/`vendor`/`carrier`/`full`), and holds only its own
+org's MCP credentials. Cross-org control — session grants out, read receipts
+in — transits the airlocks: the broker's ONLY cross-org egress is its own
+airlock's `/v1/control/relay`, and its `/v1/control/*` surface accepts only
+its own airlock's signed forward. **A broker never dials another broker or a
+foreign airlock.** The session token never leaves the owner's organisation:
+helpers read under signed SessionGrants and return signed ReadReceipts; the
+owner broker owns the taint state, must see a receipt for every issued grant
+before deciding a write, and is the only component that executes the write.
+
+Sandboxed agents reach only their airlock and this broker, so the broker also
+relays shared-plane traffic for them (`/v1/relay/*`: registry discovery and
+onboarding, bus inbox and group keys, mesh-state, heartbeats, LLM gateway) —
+each relay authenticates the caller and rejects foreign-org agents.
+
+See `docs/CONTRACTS.md` (trust/broker) for the full endpoint contract,
+PDP matrix, and env vars.
 
 ## Bus egress (`POST /v1/bus/send`)
 
@@ -24,10 +44,12 @@ record `bus.publish` stores the message id, task id, redacted paths, and the
 hashes of the original and published payloads. The broker never stores the
 payload content in the audit.
 
-The bus verifies the broker signature against `GET /v1/identity`. With
-`BUS_REQUIRE_EGRESS=1`, the bus rejects direct agent publishes. The broker is a
-content trust anchor: it can read and rewrite egress plaintext before sealing.
-Helper PTC envelopes on quote data remain independently signed.
+The bus verifies the broker signature by resolving the egress request's
+`X-Egress-Broker` identity against the registry (role `broker`, active) — one
+bus serves many brokers, one per organisation, each verified with its own key.
+With `BUS_REQUIRE_EGRESS=1`, the bus rejects direct agent publishes. The broker
+is a content trust anchor: it can read and rewrite egress plaintext before
+sealing. Helper PTC envelopes on quote data remain independently signed.
 
 ## Tool manifest (`GET /v1/manifest`)
 

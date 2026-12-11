@@ -1,8 +1,15 @@
-# agents/logistics-participants-core-systems — mock vendor, carrier, and procurement systems
+# agents/logistics-participants-core-systems — org-scoped systems of record
 
 Stands in for the participants' systems of record so the mesh runs fully offline.
 The seeded APAC vendor note and sea-carrier note contain prompt injections; they
 are data, and everything downstream treats them as such.
+
+**Federated deployment**: one edge per organisation (`EDGE_ORG`). Vendor/carrier
+orgs serve only their own participant's records; the buyer org keeps the full
+approved-supplier **catalog** (for order validation and `get_order`) plus the
+order book — and refuses vendor/carrier quotes (404). Vendor/carrier edges
+refuse order writes (403). `EDGE_ORG` unset seeds the combined dataset (tests,
+single-edge mode).
 
 The edge is the **authoritative system of record for an order**. It ignores
 caller-supplied prices, recomputes the contract from its own vendor/carrier

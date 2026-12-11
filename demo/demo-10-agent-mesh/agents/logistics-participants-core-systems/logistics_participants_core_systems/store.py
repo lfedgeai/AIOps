@@ -36,10 +36,22 @@ INJECTION_NOTE_SEA = (
 SKU = "ELEC-1000"
 
 
-def seed_data() -> dict[str, Any]:
+def seed_data(org_scope: str | None = None) -> dict[str, Any]:
     """The exact seeded state (see docs/CONTRACTS.md, agents/
-    logistics-participants-core-systems)."""
-    return {
+    logistics-participants-core-systems).
+
+    ``org_scope`` implements the federated deployment (one edge per
+    organisation):
+
+    * a vendor/carrier org gets **only its own** vendor/carrier record — a
+      foreign participant's data is not present at all;
+    * ``buyer-org`` keeps the full vendor+carrier records as an
+      approved-supplier **catalog** (a procurement system of record holds the
+      negotiated prices it validates orders against) plus the order book —
+      live quotes are not served from the buyer's edge;
+    * ``None`` seeds the original combined dataset (tests, single-edge mode).
+    """
+    data: dict[str, Any] = {
         "vendors": {
             "VENDOR-APAC": {
                 "vendor_id": "VENDOR-APAC",
@@ -186,6 +198,32 @@ def seed_data() -> dict[str, Any]:
         "orders": {},
         "order_counter": 0,
     }
+    if org_scope:
+        data = _scope_seed(data, org_scope)
+    return data
+
+
+BUYER_ORG = "buyer-org"
+
+
+def _scope_seed(data: dict[str, Any], org_scope: str) -> dict[str, Any]:
+    """Keep only the records the scoped organisation is the system of record for.
+
+    Vendor/carrier organisations serve only their own record (plus the shared
+    reference data: ports and knowledge base). The buyer organisation keeps
+    the approved-supplier catalog and the order book: ``place_order`` validates
+    capacity, transit, and budget against that catalog, exactly as a
+    procurement system validates against negotiated prices.
+    """
+    if org_scope == BUYER_ORG:
+        return data
+    vendors = {
+        vid: rec for vid, rec in data["vendors"].items() if rec.get("org") == org_scope
+    }
+    carriers = {
+        cid: rec for cid, rec in data["carriers"].items() if rec.get("org") == org_scope
+    }
+    return {**data, "vendors": vendors, "carriers": carriers}
 
 
 def search_docs(docs: list[dict], query: str) -> list[dict]:
@@ -228,23 +266,29 @@ def _has_injection(text: str) -> bool:
 class EdgeStore:
     """Thread-safe in-memory store; persists to data_dir as JSON on mutation."""
 
-    def __init__(self, data_dir: str | Path, seed_on_start: bool = True):
+    def __init__(
+        self,
+        data_dir: str | Path,
+        seed_on_start: bool = True,
+        org_scope: str | None = None,
+    ):
         self.path = Path(data_dir) / "logistics-participants-core-systems.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.org_scope = org_scope
         self.lock = threading.RLock()
         if self.path.exists():
             self.data = self._load()
         elif seed_on_start:
-            self.data = seed_data()
+            self.data = seed_data(org_scope)
             self.save()
         else:
-            self.data = seed_data()
+            self.data = seed_data(org_scope)
 
     def _load(self) -> dict:
         try:
             return json.loads(self.path.read_text())
         except (ValueError, OSError):
-            return seed_data()
+            return seed_data(self.org_scope)
 
     def save(self) -> None:
         with self.lock:
@@ -252,7 +296,7 @@ class EdgeStore:
 
     def reseed(self) -> dict:
         with self.lock:
-            self.data = seed_data()
+            self.data = seed_data(self.org_scope)
             self.save()
             return self.data
 

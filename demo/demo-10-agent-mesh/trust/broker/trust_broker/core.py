@@ -47,8 +47,10 @@ from superbp_common.crypto import (
     seal_to_agent,
     sha256_hex,
     sign_bytes,
+    sign_control,
     sign_message,
     sign_ptc,
+    verify_control,
     verify_ptc,
 )
 from superbp_common.mcp_client import MCPClient, MCPError
@@ -57,16 +59,21 @@ from superbp_common.schemas import (
     RUNG_ORDER,
     BusPublishRequest,
     BusPublishResponse,
+    ControlRelayRequest,
     GALGrant,
     GrantEscalateRequest,
     Intent,
     IntentAction,
     IntentStatus,
     MeshMessage,
+    OnboardRequest,
     ProvenanceEntry,
     PTCEnvelope,
+    ReadReceipt,
     Rung,
     SenderClass,
+    SessionGrant,
+    SessionGrantRequest,
     TaskSessionRequest,
     TaskSessionResponse,
     ToolCall,
@@ -152,8 +159,36 @@ TAINT_ESCALATION_LIMIT = 3
 DEFAULT_ADMIN_TOKEN = "mesh-admin"
 DEFAULT_BRIDGE_TOKEN = "bridge-demo-token"
 DEFAULT_BUS_URL = "http://127.0.0.1:8101"
+DEFAULT_CONTROL_TOKEN = "control-demo-token"
 BROKER_ISSUER = "svc:broker"
 BUS_PUBLISH_TIMEOUT_SECONDS = 10.0
+CONTROL_RELAY_TIMEOUT_SECONDS = 10.0
+# Registry capabilities for a per-org broker service identity.
+BROKER_ROLE_CAPABILITIES = ["bus-egress", "ptc-control"]
+AIRLOCK_ROLE = "airlock"
+BROKER_ROLE = "broker"
+
+# Per-organisation toolsets (federated deployment: one broker per org). The
+# broker only decides and executes the tools its organisation is the system of
+# record for. "full" is the original combined set (tests, central mode).
+BROKER_TOOLSETS: dict[str, frozenset[str]] = {
+    "full": frozenset(TOOL_MANIFEST),
+    "buyer": frozenset(
+        {"place_order", "get_order", "get_port_status", "search_trade_knowledge", "mesh_status"}
+    ),
+    "vendor": frozenset({"get_vendor_quotes", "mesh_status"}),
+    "carrier": frozenset({"get_carrier_quotes", "mesh_status"}),
+}
+
+
+def broker_toolset_names(toolset: str) -> frozenset[str]:
+    """Resolve a toolset name to tool names; unknown names fail closed."""
+    try:
+        return BROKER_TOOLSETS[toolset]
+    except KeyError as exc:
+        raise ValueError(
+            f"unknown BROKER_TOOLSET {toolset!r}; expected one of {sorted(BROKER_TOOLSETS)}"
+        ) from exc
 
 
 class RegistryUnavailable(Exception):
@@ -198,6 +233,7 @@ class BrokerConfig:
         registry_url: str = "http://127.0.0.1:8100",
         mcp_url: str = "http://127.0.0.1:8095",
         bus_url: str = DEFAULT_BUS_URL,
+        state_url: str = "http://127.0.0.1:8102",
         data_dir: str | Path = "./data",
         admin_token: str = DEFAULT_ADMIN_TOKEN,
         bridge_token: str = DEFAULT_BRIDGE_TOKEN,
@@ -206,10 +242,19 @@ class BrokerConfig:
         grant_ttl: int = 3600,
         task_session_ttl: int = 3600,
         token_cache_seconds: float = 30.0,
+        org: str = "",
+        name: str = "",
+        airlock_url: str = "",
+        control_token: str = DEFAULT_CONTROL_TOKEN,
+        llm_url: str = "",
+        llm_api_key: str = "",
+        enrollment_secret: str | None = None,
+        toolset: str = "full",
     ):
         self.registry_url = registry_url
         self.mcp_url = mcp_url
         self.bus_url = bus_url
+        self.state_url = state_url
         self.data_dir = str(data_dir)
         self.admin_token = admin_token
         self.bridge_token = bridge_token
@@ -218,16 +263,29 @@ class BrokerConfig:
         self.grant_ttl = grant_ttl
         self.task_session_ttl = task_session_ttl
         self.token_cache_seconds = token_cache_seconds
+        # federated deployment: this broker serves exactly one organisation
+        self.org = org
+        self.name = name or (f"broker-{org}" if org else "broker")
+        # own-org airlock control relay (the ONLY cross-org egress path)
+        self.airlock_url = airlock_url
+        self.control_token = control_token
+        # LLM gateway relay for sandboxed agents
+        self.llm_url = llm_url
+        self.llm_api_key = llm_api_key
+        self.enrollment_secret = enrollment_secret
+        self.toolset = toolset
 
     @classmethod
     def from_env(cls) -> BrokerConfig:
         from superbp_common.config import env_int, env_str, load_service_settings
 
         settings = load_service_settings("trust-broker", 8080)
+        org = env_str("BROKER_ORG", "")
         return cls(
             registry_url=env_str("MESH_REGISTRY_URL", "http://127.0.0.1:8100"),
             mcp_url=env_str("MCP_TOOLS_URL", "http://127.0.0.1:8095"),
             bus_url=env_str("MESH_BUS_URL", DEFAULT_BUS_URL),
+            state_url=env_str("MESH_STATE_URL", "http://127.0.0.1:8102"),
             data_dir=settings.data_dir,
             admin_token=env_str("ADMIN_TOKEN", DEFAULT_ADMIN_TOKEN),
             bridge_token=env_str("BRIDGE_TOKEN", DEFAULT_BRIDGE_TOKEN),
@@ -235,6 +293,14 @@ class BrokerConfig:
             bus_egress_token=env_str("BUS_EGRESS_TOKEN", DEFAULT_BUS_EGRESS_TOKEN),
             grant_ttl=env_int("GRANT_TTL_SECONDS", 3600),
             task_session_ttl=env_int("TASK_SESSION_TTL_SECONDS", 3600),
+            org=org,
+            name=env_str("AGENT_NAME", f"broker-{org}" if org else "broker"),
+            airlock_url=env_str("AIRLOCK_URL", ""),
+            control_token=env_str("AIRLOCK_CONTROL_TOKEN", DEFAULT_CONTROL_TOKEN),
+            llm_url=env_str("SUPERBP_LLM_URL", ""),
+            llm_api_key=env_str("SUPERBP_LLM_API_KEY", ""),
+            enrollment_secret=env_str("ENROLLMENT_SECRET", "") or None,
+            toolset=env_str("BROKER_TOOLSET", "full"),
         )
 
 
@@ -248,11 +314,19 @@ class Broker:
         self.lock = threading.RLock()
         self.audit = HashChainAudit(self.data_dir / "broker-audit.jsonl")
         self.secret = self._load_or_create_secret()
+        self.broker_agent_id: str | None = None
+        self.mesh_token: str | None = None
         self.private_key, self.public_key = self._load_or_create_identity()
         self.registry = MeshRegistryClient(config.registry_url)
         self.mcp = MCPClient(config.mcp_url, service_token=config.mcp_service_token)
+        self.tools = {
+            name: info
+            for name, info in TOOL_MANIFEST.items()
+            if name in broker_toolset_names(config.toolset)
+        }
         self._token_cache: dict[str, tuple[str, float]] = {}
         self._org_cache: dict[str, tuple[str, float]] = {}
+        self.http = httpx.Client(timeout=CONTROL_RELAY_TIMEOUT_SECONDS)
 
         grants_path = self.data_dir / "grants.json"
         self.grants: dict[str, dict[str, dict]] = (
@@ -273,6 +347,14 @@ class Broker:
             if task_sessions_path.exists()
             else {}
         )
+        control_grants_path = self.data_dir / "control-grants.json"
+        self.control_grants: dict[str, dict[str, dict]] = (
+            json.loads(control_grants_path.read_text())
+            if control_grants_path.exists()
+            else {}
+        )
+        # registry service identity for this broker (role=broker, org=<own org>)
+        self._ensure_onboarded()
 
     # ------------------------------------------------------------ persistence
 
@@ -300,14 +382,77 @@ class Broker:
                         path.chmod(0o600)
                     except OSError:
                         pass
+                    self.broker_agent_id = data.get("agent_id")
+                    self.mesh_token = data.get("mesh_token")
                     return data["private_key"], data["public_key"]
             except (ValueError, OSError):
                 logger.warning("could not read %s; rotating broker identity", path)
         private_key, public_key = generate_keypair()
         self._write_private(
-            path, json.dumps({"private_key": private_key, "public_key": public_key})
+            path,
+            json.dumps(
+                {"private_key": private_key, "public_key": public_key}
+            ),
         )
         return private_key, public_key
+
+    def _write_identity(self, private_key: str, public_key: str) -> None:
+        self._write_private(
+            self.data_dir / "keys" / "broker.json",
+            json.dumps(
+                {
+                    "private_key": private_key,
+                    "public_key": public_key,
+                    "agent_id": self.broker_agent_id,
+                    "mesh_token": self.mesh_token,
+                }
+            ),
+        )
+
+    def _ensure_onboarded(self) -> None:
+        """Resume or create this broker's registry service identity (best effort).
+
+        The federated topology has one broker per organisation. The registry is
+        the authority for broker identities: airlocks and owner brokers verify
+        session-grant / read-receipt signatures against the signing broker's
+        registered public key, and the bus resolves the egress key the same way.
+        """
+        if self.broker_agent_id and self.mesh_token:
+            try:
+                info = self.registry.verify_token(self.mesh_token)
+                if info.get("valid") and info.get("status") == "active":
+                    return
+            except (MeshError, httpx.HTTPError):
+                logger.warning(
+                    "registry unavailable; broker identity verification deferred"
+                )
+                return
+        try:
+            response = self.registry.onboard(
+                OnboardRequest(
+                    name=self.config.name,
+                    role=BROKER_ROLE,
+                    capabilities=list(BROKER_ROLE_CAPABILITIES),
+                    public_key=self.public_key,
+                    owner=self.config.org or "mesh",
+                    org=self.config.org,
+                    enrollment_secret=self.config.enrollment_secret,
+                )
+            )
+        except (MeshError, httpx.HTTPError) as exc:
+            logger.warning("broker onboarding failed (will retry on demand): %s", exc)
+            return
+        self.broker_agent_id = response.agent_id
+        self.mesh_token = response.mesh_token
+        self._write_identity(self.private_key, self.public_key)
+        logger.info("broker onboarded as %s (org %s)", self.broker_agent_id, self.config.org)
+
+    @property
+    def issuer(self) -> str:
+        """The issuer id stamped on this broker's envelopes and control models."""
+        return self.broker_agent_id or (
+            f"{BROKER_ISSUER}-{self.config.org}" if self.config.org else BROKER_ISSUER
+        )
 
     @staticmethod
     def _write_private(path: Path, text: str) -> None:
@@ -339,6 +484,9 @@ class Broker:
         _atomic_write_json(self.data_dir / "sessions.json", self.sessions)
         _atomic_write_json(self.data_dir / "task-sessions.json", self.task_sessions)
 
+    def _persist_control_grants(self) -> None:
+        _atomic_write_json(self.data_dir / "control-grants.json", self.control_grants)
+
     def _sign_grant(self, grant: GALGrant) -> str:
         payload = canonical_json(grant.model_dump(exclude={"signature"}))
         return hmac.new(
@@ -352,7 +500,31 @@ class Broker:
     # ------------------------------------------------------------ identity / auth
 
     def identity(self) -> dict:
-        return {"issuer": BROKER_ISSUER, "public_key": self.public_key}
+        return {
+            "issuer": self.issuer,
+            "public_key": self.public_key,
+            "org": self.config.org,
+            "toolset": self.config.toolset,
+        }
+
+    def _broker_public_key(self, broker_agent_id: str | None) -> str | None:
+        """Resolve another broker's public key from the registry (role check).
+
+        Only active records with role ``broker`` are accepted — the registry is
+        the authority for which service identities may sign grants, receipts,
+        and bus egress.
+        """
+        if not broker_agent_id:
+            return None
+        if broker_agent_id == self.issuer:
+            return self.public_key
+        try:
+            record = self.registry.get_agent(broker_agent_id)
+        except (MeshError, httpx.HTTPError):
+            return None
+        if record is None or record.status.value != "active" or record.role != BROKER_ROLE:
+            return None
+        return record.public_key
 
     def verify_token(self, token: str) -> str | None:
         """Resolve a mesh token to an agent_id via the registry (30s cache)."""
@@ -373,7 +545,7 @@ class Broker:
     def _issuer_public_key(self, issuer: str | None) -> str | None:
         if not issuer:
             return None
-        if issuer == BROKER_ISSUER:
+        if issuer == self.issuer:
             return self.public_key
         try:
             record = self.registry.get_agent(issuer)
@@ -398,6 +570,26 @@ class Broker:
         org = record.org if record is not None else ""
         self._org_cache[agent_id] = (org, now + self.config.token_cache_seconds)
         return org
+
+    def agent_org(self, agent_id: str | None) -> str:
+        """Public wrapper: the caller's organisation per the registry."""
+        return self._agent_org(agent_id)
+
+    def airlock_public_key(self, issuer: str | None) -> str | None:
+        """Resolve an airlock's public key; only this org's own airlock is valid."""
+        if not issuer:
+            return None
+        try:
+            record = self.registry.get_agent(issuer)
+        except (MeshError, httpx.HTTPError):
+            return None
+        if record is None or record.status.value != "active":
+            return None
+        if record.role != AIRLOCK_ROLE:
+            return None
+        if self.config.org and record.org != self.config.org:
+            return None
+        return record.public_key
 
     # ------------------------------------------------------------ bus egress
 
@@ -490,11 +682,20 @@ class Broker:
                 sealed=sealed,
             )
             sign_message(self.private_key, msg)
+            headers = {
+                "X-Bus-Egress-Token": self.config.bus_egress_token,
+                # name this broker for registry-based signature verification:
+                # one broker per organisation, the bus resolves the key by id
+                "X-Egress-Broker": self.issuer,
+            }
+            if not self.broker_agent_id:
+                self._ensure_onboarded()
+                headers["X-Egress-Broker"] = self.issuer
             try:
                 resp = httpx.post(
                     f"{self.config.bus_url}/v1/send",
                     json=msg.model_dump(),
-                    headers={"X-Bus-Egress-Token": self.config.bus_egress_token},
+                    headers=headers,
                     timeout=BUS_PUBLISH_TIMEOUT_SECONDS,
                 )
             except httpx.HTTPError as exc:
@@ -710,6 +911,11 @@ class Broker:
                 "taint_escalations": 0,
                 "created_at": utcnow(),
                 "expires_at": expires_at,
+                # federated cross-org reads: grants issued to helper orgs and
+                # the read receipts they return (the owner broker must see a
+                # receipt for every grant before it decides a write)
+                "grants": {},
+                "receipts": [],
             }
             self._persist_sessions()
             self.audit.append(
@@ -752,6 +958,19 @@ class Broker:
 
     def _taint(self, session: dict, reason: str) -> None:
         if session.get("tainted"):
+            # Taint is monotonic, but every additional source is recorded:
+            # the audit must show each boundary crossing (receipts AND
+            # envelopes), not just the first one.
+            self.audit.append(
+                session.get("owner_agent_id") or session.get("agent_id") or "broker",
+                "session.taint_source",
+                "already_tainted",
+                {
+                    "session": session.get("session_id"),
+                    "task_id": session.get("task_id"),
+                    "reason": reason,
+                },
+            )
             return
         session["tainted"] = True
         self._persist_sessions()
@@ -765,6 +984,368 @@ class Broker:
                 "reason": reason,
             },
         )
+
+    # ------------------------------------------------------------ control plane
+    #
+    # Cross-organisation control flow (all of it transits airlocks; a broker
+    # never dials another broker or a foreign airlock):
+    #
+    #   owner broker --(own airlock relay)--> helper org airlock --> helper broker
+    #   helper broker --(own airlock relay)--> owner org airlock --> owner broker
+    #
+    # The owner broker issues signed SessionGrants; helper brokers execute
+    # reads on their own organisation's systems and return signed ReadReceipts;
+    # the owner broker owns the session, the taint state, and the write gate.
+
+    def _task_session_by_id(self, session_id: str) -> dict | None:
+        for raw in self.task_sessions.values():
+            if raw.get("session_id") == session_id:
+                return raw
+        return None
+
+    def _control_grant_for(self, session_id: str | None, org: str) -> dict | None:
+        """The stored inbound session grant matching (session, caller org).
+
+        Grants are stored per session keyed by the OWNER org; one session has
+        one owner, so the match is on the grant's audience organisation.
+        """
+        if not session_id:
+            return None
+        for grant in (self.control_grants.get(session_id) or {}).values():
+            if grant.get("audience_org") == org:
+                return grant
+        return None
+
+    def _relay_control(self, destination_org: str, kind: str, message: dict) -> str:
+        """Hand a control message to the OWN airlock for relay to a peer org.
+
+        Returns "" on success or a human-readable failure reason. This is the
+        only cross-org egress path from a broker.
+        """
+        if not self.config.airlock_url:
+            return "no airlock control relay configured for this broker"
+        if not self.broker_agent_id:
+            self._ensure_onboarded()
+        body = ControlRelayRequest(
+            destination_org=destination_org, kind=kind, message=message
+        ).model_dump()
+        try:
+            resp = self.http.post(
+                f"{self.config.airlock_url.rstrip('/')}/v1/control/relay",
+                json=body,
+                headers={"X-Control-Token": self.config.control_token},
+            )
+        except httpx.HTTPError as exc:
+            return f"airlock relay unreachable: {exc}"
+        if resp.status_code >= 400:
+            return f"airlock relay rejected: HTTP {resp.status_code}: {resp.text[:200]}"
+        return ""
+
+    def issue_grants(
+        self, agent_id: str, task_id: str, req: SessionGrantRequest
+    ) -> list[dict]:
+        """Owner-only: sign and deliver session grants to helper organisations."""
+        with self.lock:
+            session = None
+            for raw in self.task_sessions.values():
+                if raw.get("task_id") == task_id:
+                    session = raw
+                    break
+            if session is None:
+                raise BrokerError(f"no task session for task {task_id}")
+            if session.get("owner_agent_id") != agent_id:
+                raise BrokerError("only the task owner may issue session grants")
+            if not req.orgs:
+                raise BrokerError("at least one helper organisation is required")
+
+            unknown = [t for t in req.tools if t not in TOOL_MANIFEST]
+            if unknown:
+                raise BrokerError(f"unknown tools: {', '.join(unknown)}")
+
+            results: list[dict] = []
+            for org in req.orgs:
+                if org == self.config.org:
+                    results.append(
+                        {"org": org, "delivered": False, "detail": "own organisation"}
+                    )
+                    continue
+                try:
+                    peers = self.registry.list_agents(
+                        role=BROKER_ROLE, org=org, status="active"
+                    )
+                except (MeshError, httpx.HTTPError) as exc:
+                    results.append({"org": org, "delivered": False, "detail": str(exc)})
+                    continue
+                if not peers:
+                    results.append(
+                        {"org": org, "delivered": False, "detail": "no active broker for org"}
+                    )
+                    continue
+                audience = peers[0]
+                expires_at = datetime.fromtimestamp(
+                    datetime.now(UTC).timestamp() + self.config.grant_ttl, UTC
+                ).isoformat()
+                grant = SessionGrant(
+                    grant_id=f"G-{uuid4().hex[:10]}",
+                    session_id=session["session_id"],
+                    task_id=task_id,
+                    owner_org=self.config.org or session.get("owner_org") or "",
+                    owner_broker_id=self.issuer,
+                    audience_org=org,
+                    audience_broker_id=audience.agent_id,
+                    allowed_tools=list(req.tools),
+                    issued_at=utcnow(),
+                    expires_at=expires_at,
+                )
+                sign_control(self.private_key, grant)
+                error = self._relay_control(org, "grant", grant.model_dump())
+                entry = {
+                    "org": org,
+                    "grant_id": grant.grant_id,
+                    "session_id": grant.session_id,
+                    "delivered": not error,
+                    "broker": audience.agent_id,
+                }
+                if error:
+                    entry["detail"] = error
+                session.setdefault("grants", {})[org] = {
+                    "grant_id": grant.grant_id,
+                    "tools": list(req.tools),
+                    "broker": audience.agent_id,
+                    "receipt": None,
+                }
+                results.append(entry)
+            self._persist_sessions()
+            for entry in results:
+                self.audit.append(
+                    agent_id,
+                    "control.grant_issued",
+                    "delivered" if entry.get("delivered") else "failed",
+                    {
+                        "task_id": task_id,
+                        "session": session.get("session_id"),
+                        "org": entry.get("org"),
+                        "grant_id": entry.get("grant_id"),
+                        "tools": req.tools,
+                    },
+                )
+            return results
+
+    def receive_control_grant(self, grant: SessionGrant) -> dict:
+        """Store an inbound session grant delivered by the own-org airlock."""
+        with self.lock:
+            if grant.audience_org != self.config.org:
+                raise BrokerError("session grant audience is not this organisation")
+            if grant.audience_broker_id != self.issuer:
+                raise BrokerError("session grant is addressed to a different broker")
+            key = self._broker_public_key(grant.owner_broker_id)
+            if key is None or not verify_control(key, grant):
+                self.audit.append(
+                    grant.owner_broker_id or "unknown",
+                    "control.grant",
+                    "rejected",
+                    {"session": grant.session_id, "reason": "unverified issuer"},
+                )
+                raise BrokerError("unverified session grant (unknown or invalid issuer)")
+            owner_org = self._agent_org(grant.owner_broker_id)
+            if not owner_org or owner_org != grant.owner_org:
+                raise BrokerError("session grant owner org mismatch")
+            expires = _parse_ts(grant.expires_at)
+            if expires is not None and expires < datetime.now(UTC):
+                raise BrokerError("session grant expired")
+
+            stored = (self.control_grants.get(grant.session_id) or {}).get(
+                grant.owner_org
+            )
+            if stored and stored.get("grant_id") == grant.grant_id:
+                return {"ok": True, "duplicate": True}
+            self.control_grants.setdefault(grant.session_id, {})[grant.owner_org] = (
+                grant.model_dump()
+            )
+            self._persist_control_grants()
+            self.audit.append(
+                grant.owner_broker_id,
+                "control.grant",
+                "accepted",
+                {
+                    "session": grant.session_id,
+                    "task_id": grant.task_id,
+                    "owner_org": grant.owner_org,
+                    "tools": grant.allowed_tools,
+                },
+            )
+            return {"ok": True}
+
+    def receive_control_receipt(self, receipt: ReadReceipt) -> dict:
+        """Record a helper broker's read receipt and apply the taint rule."""
+        with self.lock:
+            if receipt.owner_org != self.config.org:
+                raise BrokerError("read receipt is addressed to another organisation")
+            if receipt.owner_broker_id != self.issuer:
+                raise BrokerError("read receipt is addressed to a different broker")
+            key = self._broker_public_key(receipt.caller_broker_id)
+            if key is None or not verify_control(key, receipt):
+                self.audit.append(
+                    receipt.caller_broker_id or "unknown",
+                    "control.receipt",
+                    "rejected",
+                    {"session": receipt.session_id, "reason": "unverified issuer"},
+                )
+                raise BrokerError("unverified read receipt (unknown or invalid issuer)")
+            caller_org = self._agent_org(receipt.caller_broker_id)
+            if not caller_org or caller_org != receipt.caller_org:
+                raise BrokerError("read receipt caller org mismatch")
+
+            session = self._task_session_by_id(receipt.session_id)
+            if session is None:
+                raise BrokerError(f"unknown task session: {receipt.session_id}")
+            grant_rec = (session.get("grants") or {}).get(receipt.caller_org)
+            if grant_rec is None or grant_rec.get("grant_id") != receipt.grant_id:
+                raise BrokerError("no matching session grant for this receipt")
+
+            receipts = session.setdefault("receipts", [])
+            if any(r.get("receipt_id") == receipt.receipt_id for r in receipts):
+                return {"ok": True, "duplicate": True}
+            receipts.append(
+                {
+                    "receipt_id": receipt.receipt_id,
+                    "grant_id": receipt.grant_id,
+                    "caller_org": receipt.caller_org,
+                    "data_org": receipt.data_org,
+                    "tool": receipt.tool,
+                    "result_hash": receipt.result_hash,
+                    "received_at": utcnow(),
+                }
+            )
+            grant_rec["receipt"] = receipt.receipt_id
+            self._persist_sessions()
+            self.audit.append(
+                receipt.caller_broker_id,
+                "control.receipt",
+                "accepted",
+                {
+                    "session": receipt.session_id,
+                    "task_id": receipt.task_id,
+                    "caller_org": receipt.caller_org,
+                    "data_org": receipt.data_org,
+                    "tool": receipt.tool,
+                    "result_hash": receipt.result_hash,
+                },
+            )
+            # The taint rule, computed at the only vantage point that owns the
+            # session: data that crossed an organisation boundary taints it,
+            # whatever the sender's own trust label says.
+            if (
+                receipt.data_org != session.get("owner_org")
+                or receipt.caller_org != session.get("owner_org")
+            ):
+                self._taint(session, "cross_org_read_receipt")
+            return {"ok": True, "tainted": bool(session.get("tainted"))}
+
+    def _federated_read(self, agent_id: str, call: ToolCall, grant_raw: dict) -> ToolResult:
+        """Execute a read under an inbound session grant (helper broker).
+
+        The read runs against THIS organisation's system (internal, untainted
+        here), then a signed read receipt is delivered to the owner broker via
+        the airlock relay. A receipt that cannot be delivered fails the read
+        closed: the owner broker must see the receipt before it decides a
+        write.
+        """
+        grant = SessionGrant.model_validate(grant_raw)
+        info = TOOL_MANIFEST[call.tool]
+        caller_org = self._agent_org(agent_id)
+
+        def _denied(reason: str) -> ToolResult:
+            rec = self.audit.append(
+                agent_id,
+                "tool.call",
+                "denied",
+                {
+                    "tool": call.tool,
+                    "session": grant.session_id,
+                    "federated": True,
+                    "reason": reason,
+                },
+            )
+            return ToolResult(
+                status="denied", tool=call.tool, reason=reason, audit_seq=rec.seq
+            )
+
+        if info["rw"] != "read":
+            return _denied("session grants never authorise writes")
+        if grant.audience_org != caller_org:
+            return _denied("caller is not in the grant audience organisation")
+        if call.tool not in grant.allowed_tools:
+            return _denied(f"tool {call.tool} is not allowed by the session grant")
+        expires = _parse_ts(grant.expires_at)
+        if expires is not None and expires < datetime.now(UTC):
+            return _denied("session grant expired")
+
+        result = self._execute(call.tool, call.args)
+        if result.status != "ok":
+            self.audit.append(
+                agent_id,
+                "tool.call",
+                "error",
+                {"tool": call.tool, "session": grant.session_id, "federated": True},
+            )
+            return result
+
+        data_org = self.config.org
+        if isinstance(result.result, dict):
+            data_org = str(result.result.get("org") or self.config.org)
+        receipt = ReadReceipt(
+            receipt_id=f"R-{uuid4().hex[:10]}",
+            grant_id=grant.grant_id,
+            session_id=grant.session_id,
+            task_id=grant.task_id,
+            owner_org=grant.owner_org,
+            owner_broker_id=grant.owner_broker_id,
+            caller_org=self.config.org,
+            caller_broker_id=self.issuer,
+            data_org=data_org,
+            tool=call.tool,
+            result_hash=sha256_hex(canonical_json(result.result)),
+            issued_at=utcnow(),
+        )
+        sign_control(self.private_key, receipt)
+        error = self._relay_control(grant.owner_org, "receipt", receipt.model_dump())
+        if error:
+            # fail closed: an undeliverable receipt must not become an
+            # invisible read at the owner broker
+            self.audit.append(
+                agent_id,
+                "control.receipt",
+                "failed",
+                {
+                    "session": grant.session_id,
+                    "owner_org": grant.owner_org,
+                    "reason": error,
+                },
+            )
+            return ToolResult(
+                status="error",
+                tool=call.tool,
+                reason=f"read receipt could not be delivered to the task owner: {error}",
+            )
+        result.ptc = self._internal_read_envelope(agent_id, call.tool, data_org)
+        rec = self.audit.append(
+            agent_id,
+            "tool.call",
+            "allow",
+            {
+                "tool": call.tool,
+                "session": grant.session_id,
+                "task_id": grant.task_id,
+                "federated": True,
+                "owner_org": grant.owner_org,
+                "data_org": data_org,
+                "receipt_id": receipt.receipt_id,
+                "executed": True,
+            },
+        )
+        result.audit_seq = rec.seq
+        return result
 
     # ------------------------------------------------------------ PDP
 
@@ -781,7 +1362,7 @@ class Broker:
             source=tool,
             taint=True,
             trust_label="untrusted",
-            issuer=BROKER_ISSUER,
+            issuer=self.issuer,
             provenance=[
                 ProvenanceEntry(
                     ts=utcnow(),
@@ -801,7 +1382,7 @@ class Broker:
             source=tool,
             taint=False,
             trust_label="trusted",
-            issuer=BROKER_ISSUER,
+            issuer=self.issuer,
             org=org,
             provenance=[
                 ProvenanceEntry(
@@ -934,13 +1515,21 @@ class Broker:
             self.ensure_grants(agent_id)
             self._check_ttl(agent_id)
 
-            info = TOOL_MANIFEST.get(call.tool)
+            info = self.tools.get(call.tool)
             if info is None:
                 rec = self.audit.append(
                     agent_id,
                     "tool.call",
                     "denied",
-                    {"tool": call.tool, "reason": "unknown tool"},
+                    {
+                        "tool": call.tool,
+                        "reason": (
+                            "unknown tool"
+                            if call.tool not in TOOL_MANIFEST
+                            else f"tool not in this organisation's toolset "
+                            f"({self.config.toolset})"
+                        ),
+                    },
                 )
                 return ToolResult(
                     status="denied",
@@ -948,6 +1537,15 @@ class Broker:
                     reason=f"unknown tool: {call.tool}",
                     audit_seq=rec.seq,
                 )
+
+            # Federated read path: an agent of THIS org reading under an inbound
+            # session grant issued by another org's broker (the task owner).
+            if not call.session_token:
+                grant_raw = self._control_grant_for(
+                    call.session_id, self._agent_org(agent_id)
+                )
+                if grant_raw is not None:
+                    return self._federated_read(agent_id, call, grant_raw)
 
             session, is_task_session = self._resolve_session(agent_id, call)
             self._apply_envelopes(session, call.ptc_envelopes)
@@ -991,6 +1589,24 @@ class Broker:
             # writes
             if is_task_session and session.get("owner_agent_id") != agent_id:
                 raise BrokerError("only the task owner may write with this task session")
+
+            # The owner broker must see a read receipt for every issued grant
+            # before it decides a write: an outstanding grant means incomplete
+            # provenance, and the decision fails closed to a human.
+            outstanding = [
+                org
+                for org, g in (session.get("grants") or {}).items()
+                if not g.get("receipt")
+            ]
+            if is_task_session and outstanding:
+                return self._require_approval(
+                    agent_id,
+                    call,
+                    "session grants outstanding without read receipts: "
+                    + ", ".join(sorted(outstanding)),
+                    session,
+                    taint_caused=False,
+                )
 
             action_class = info["action_class"]
             if (
