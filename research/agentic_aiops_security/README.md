@@ -1,10 +1,10 @@
-# 🔬 Project Title: Scope & History-Aware Agentic Security (SHAS)
+# Project Title: Scope & History-Aware Agentic Security (SHAS)
 
 > **Executive Summary:** A wrapper on SPIFFE/SPIRE that binds an agent's formulation, scope, local history, and commission window, so a context attack carried across a trust boundary cannot become the next brief or the primary store.
 
 ---
 
-## 📌 Research Overview
+## Research Overview
 * **Status:** `🏗️ In-Progress`
 * **Domain:** Agentic AIOps Security
 * **Core Question:** When does the SHAS architecture entail that direct prompt injection, indirect prompt injection, context hacking of shared memory, and temporal reuse of memory or commission stay inside the minted task?
@@ -13,7 +13,7 @@ Working papers by O'Neill Joseph, November and December 2026. The argument is re
 
 ---
 
-## 🎯 Desired Outcomes
+## Desired Outcomes
 * **Primary Objective:** Reconstruct the architecture as an argument, name the joints where a conclusion is not yet entailed, and supply the connections that close those joints.
 * **Key Deliverables:**
     - [x] **Architecture note:** Distributed framework, with the consolidated flow and the trust, minting, and execution diagrams.
@@ -27,7 +27,7 @@ Working papers by O'Neill Joseph, November and December 2026. The argument is re
 
 ---
 
-## 🛠 Methodology & Framework
+##  Methodology & Framework
 The work is a theoretical reconstruction in three passes, followed by an evaluation design. The architecture note states the components. The validation paper asks whether each conclusion is entailed by those components. The critique grants the repairs already in the note and marks the joints that still need a premise. The repairs paper supplies those premises from mechanisms published since 2017: an external authorization decision before a profile is published, a policy enforcement point on the tool call, and an inspection of staged effects before reconcile. The evaluation paper then says what an experiment would have to observe before any of it could be called confirmed, and separates the claims an experiment can decide from the ones only the argument can.
 
 * **Approach:** Argument reconstruction. Each conclusion has to follow from a connection the architecture actually states.
@@ -66,7 +66,7 @@ Tier one is the first milestone and needs nothing that is not already in this re
 
 ---
 
-## 📊 Data Management & Transparency
+## Data Management & Transparency
 1. **Source:** No measurements in this stage. The inputs are the architecture note and the literature cited from the working papers. The corpora in `config/corpus/` are case descriptions written against the claim registry, not captured traffic, and they are versioned and split into development and held-out before any tuning.
 2. **Processing:** Papers are Markdown with one shared bibliography at `docs/references/references.bib`. Companion papers cite each other as `@validation` and `@critique`. Evaluation runs are JSON Lines against the contract in `docs/evaluation/ledger-schema.md`; a hand-written ledger must declare itself synthetic, and the scorer refuses to file a report built from one.
 3. **Ethical Considerations:** The study describes containment of context attacks. It does not include personal data, production credentials, or procedures for carrying out those attacks. The attack corpus names the carrier, the boundary, and the effect a case must produce. It does not contain working payloads, and it should not acquire any.
